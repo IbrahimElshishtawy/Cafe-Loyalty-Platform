@@ -10,6 +10,9 @@
     "api:build": "npm --prefix apps/api run build",
     "api:test": "npm --prefix apps/api run test",
     "api:test:e2e": "npm --prefix apps/api run test:e2e",
+    "web:dev": "npm --prefix apps/web run dev",
+    "web:build": "npm --prefix apps/web run build",
+    "web:typecheck": "npm --prefix apps/web run typecheck",
     "prisma:generate": "npm --prefix apps/api run prisma:generate",
     "prisma:migrate": "npm --prefix apps/api run prisma:migrate",
     "prisma:seed": "npm --prefix apps/api run prisma:seed"

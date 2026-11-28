@@ -1,0 +1,199 @@
+'use client';
+
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+} from 'react';
+import {
+  apiRequest,
+  clearStoredSession,
+  getStoredTokens,
+  setStoredTenantId,
+  setStoredTokens,
+} from '@/services/api';
+import {
+  AuthResponse,
+  CafeItem,
+  PaginatedResponse,
+  TenantMembershipSummary,
+  UserProfile,
+} from '@/types/api';
+
+interface AuthContextValue {
+  user: UserProfile | null;
+  loading: boolean;
+  activeTenantId: string | null;
+  activeTenant: TenantMembershipSummary | null;
+  cafes: CafeItem[];
+  activeCafe: CafeItem | null;
+  setActiveTenantId: (tenantId: string) => void;
+  setActiveCafeId: (cafeId: string) => void;
+  refreshSession: () => Promise<void>;
+  login: (identifier: string, password: string) => Promise<void>;
+  register: (payload: {
+    fullName: string;
+    email?: string;
+    phone?: string;
+    password: string;
+  }) => Promise<void>;
+  logout: () => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [activeTenantId, setActiveTenantIdState] = useState<string | null>(null);
+  const [cafes, setCafes] = useState<CafeItem[]>([]);
+  const [activeCafeId, setActiveCafeIdState] = useState<string | null>(null);
+
+  const loadCafesForTenant = useCallback(async (tenantId: string) => {
+    try {
+      const res = await apiRequest<PaginatedResponse<CafeItem>>(
+        '/cafes?limit=50',
+        { tenantId },
+      );
+      setCafes(res.data);
+      const savedCafe = localStorage.getItem('cl_active_cafe_id');
+      const matched = res.data.find((c) => c.id === savedCafe) ?? res.data[0];
+      if (matched) {
+        setActiveCafeIdState(matched.id);
+        localStorage.setItem('cl_active_cafe_id', matched.id);
+      } else {
+        setActiveCafeIdState(null);
+      }
+    } catch {
+      setCafes([]);
+      setActiveCafeIdState(null);
+    }
+  }, []);
+
+  const refreshSession = useCallback(async () => {
+    const { accessToken, tenantId: storedTenant } = getStoredTokens();
+    if (!accessToken) {
+      setUser(null);
+      setLoading(false);
+      return;
+    }
+
+    try {
+      const profile = await apiRequest<UserProfile>('/auth/me');
+      setUser(profile);
+
+      const memberships = profile.tenantMemberships ?? [];
+      const chosenTenant =
+        memberships.find((m) => m.tenantId === storedTenant)?.tenantId ??
+        memberships[0]?.tenantId ??
+        null;
+
+      setActiveTenantIdState(chosenTenant);
+      setStoredTenantId(chosenTenant);
+
+      if (chosenTenant) {
+        await loadCafesForTenant(chosenTenant);
+      }
+    } catch {
+      clearStoredSession();
+      setUser(null);
+      setActiveTenantIdState(null);
+      setCafes([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [loadCafesForTenant]);
+
+  useEffect(() => {
+    refreshSession();
+  }, [refreshSession]);
+
+  const setActiveTenantId = useCallback(
+    (tenantId: string) => {
+      setActiveTenantIdState(tenantId);
+      setStoredTenantId(tenantId);
+      loadCafesForTenant(tenantId);
+    },
+    [loadCafesForTenant],
+  );
+
+  const setActiveCafeId = useCallback((cafeId: string) => {
+    setActiveCafeIdState(cafeId);
+    localStorage.setItem('cl_active_cafe_id', cafeId);
+  }, []);
+
+  const login = async (identifier: string, password: string) => {
+    const res = await apiRequest<AuthResponse>('/auth/login', {
+      method: 'POST',
+      body: { identifier, password, deviceInfo: 'Cafe Loyalty Web Dashboard' },
+      skipAuth: true,
+    });
+    setStoredTokens(res.accessToken, res.refreshToken);
+    await refreshSession();
+  };
+
+  const register = async (payload: {
+    fullName: string;
+    email?: string;
+    phone?: string;
+    password: string;
+  }) => {
+    const res = await apiRequest<AuthResponse>('/auth/register', {
+      method: 'POST',
+      body: { ...payload, deviceInfo: 'Cafe Loyalty Web Dashboard' },
+      skipAuth: true,
+    });
+    setStoredTokens(res.accessToken, res.refreshToken);
+    await refreshSession();
+  };
+
+  const logout = async () => {
+    const { refreshToken } = getStoredTokens();
+    try {
+      await apiRequest('/auth/logout', {
+        method: 'POST',
+        body: { refreshToken },
+      });
+    } catch {
+      // ignore logout error
+    }
+    clearStoredSession();
+    setUser(null);
+    setActiveTenantIdState(null);
+    setCafes([]);
+    setActiveCafeIdState(null);
+  };
+
+  const activeTenant =
+    user?.tenantMemberships?.find((m) => m.tenantId === activeTenantId) ?? null;
+  const activeCafe = cafes.find((c) => c.id === activeCafeId) ?? cafes[0] ?? null;
+
+  return (
+    <AuthContext.Provider
+      value={{
+        user,
+        loading,
+        activeTenantId,
+        activeTenant,
+        cafes,
+        activeCafe,
+        setActiveTenantId,
+        setActiveCafeId,
+        refreshSession,
+        login,
+        register,
+        logout,
+      }}
+    >
+      {children}
+    </AuthContext.Provider>
+  );
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used inside AuthProvider');
+  return ctx;
+}
