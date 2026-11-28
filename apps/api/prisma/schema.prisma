@@ -1,0 +1,618 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// Enums
+// ============================================================================
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  DELETED
+}
+
+enum PlatformRole {
+  USER
+  SUPER_ADMIN
+}
+
+enum TenantStatus {
+  ACTIVE
+  SUSPENDED
+  TRIAL
+  CANCELLED
+}
+
+enum TenantRole {
+  OWNER
+  MANAGER
+  CASHIER
+}
+
+enum TenantMemberStatus {
+  ACTIVE
+  INVITED
+  SUSPENDED
+}
+
+enum CafeStatus {
+  ACTIVE
+  INACTIVE
+  SUSPENDED
+}
+
+enum BranchStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum MembershipStatus {
+  ACTIVE
+  SUSPENDED
+  REVOKED
+}
+
+enum QrTokenType {
+  CUSTOMER_MEMBERSHIP
+  BRANCH_JOIN
+}
+
+enum PurchaseStatus {
+  COMPLETED
+  REFUNDED
+  CANCELLED
+}
+
+enum LoyaltyTransactionType {
+  EARN
+  REDEEM
+  REFUND
+  ADJUSTMENT
+  EXPIRE
+}
+
+enum RewardStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum RedemptionStatus {
+  COMPLETED
+  CANCELLED
+}
+
+enum CampaignType {
+  BROADCAST
+  GEOFENCE
+  WELCOME
+  BIRTHDAY
+}
+
+enum CampaignStatus {
+  DRAFT
+  ACTIVE
+  PAUSED
+  ENDED
+}
+
+enum GeofenceEventType {
+  ENTER
+  EXIT
+  DWELL
+}
+
+enum GeofenceEventStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum NotificationType {
+  PURCHASE
+  REWARD
+  CAMPAIGN
+  GEOFENCE
+  SYSTEM
+}
+
+enum DeliveryStatus {
+  PENDING
+  SENT
+  DELIVERED
+  FAILED
+}
+
+enum ConsentType {
+  PUSH_NOTIFICATIONS
+  LOCATION_MARKETING
+  BACKGROUND_LOCATION
+}
+
+// ============================================================================
+// Core Identity & Auth
+// ============================================================================
+
+model User {
+  id           String       @id @default(uuid()) @db.Uuid
+  fullName     String       @map("full_name")
+  email        String?      @unique
+  phone        String?      @unique
+  passwordHash String       @map("password_hash")
+  platformRole PlatformRole @default(USER) @map("platform_role")
+  status       UserStatus   @default(ACTIVE)
+  createdAt    DateTime     @default(now()) @map("created_at")
+  updatedAt    DateTime     @updatedAt @map("updated_at")
+  deletedAt    DateTime?    @map("deleted_at")
+
+  refreshTokens     RefreshToken[]
+  deviceTokens      DeviceToken[]
+  tenantMemberships TenantMember[]
+  memberships       Membership[]
+  cashierPurchases  Purchase[]         @relation("CashierPurchases")
+  cashierRedemptions RewardRedemption[] @relation("CashierRedemptions")
+  notificationLogs  NotificationLog[]
+  consents          UserConsent[]
+  auditLogs         AuditLog[]
+
+  @@index([status])
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash")
+  deviceInfo String?   @map("device_info")
+  ipAddress  String?   @map("ip_address")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  createdAt  DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+  @@map("refresh_tokens")
+}
+
+model DeviceToken {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  token     String   @unique
+  platform  String // android | ios | web
+  isActive  Boolean  @default(true) @map("is_active")
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+// ============================================================================
+// Multi-Tenancy & Subscriptions
+// ============================================================================
+
+model SubscriptionPlan {
+  id                String   @id @default(uuid()) @db.Uuid
+  code              String   @unique // starter | growth | pro
+  name              String
+  description       String?
+  maxBranches       Int      @default(1) @map("max_branches")
+  maxStaff          Int      @default(5) @map("max_staff")
+  geofencingEnabled Boolean  @default(false) @map("geofencing_enabled")
+  campaignsEnabled  Boolean  @default(false) @map("campaigns_enabled")
+  isActive          Boolean  @default(true) @map("is_active")
+  createdAt         DateTime @default(now()) @map("created_at")
+  updatedAt         DateTime @updatedAt @map("updated_at")
+
+  tenants Tenant[]
+
+  @@map("subscription_plans")
+}
+
+model Tenant {
+  id                 String       @id @default(uuid()) @db.Uuid
+  name               String
+  slug               String       @unique
+  status             TenantStatus @default(ACTIVE)
+  subscriptionPlanId String?      @map("subscription_plan_id") @db.Uuid
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+  deletedAt          DateTime?    @map("deleted_at")
+
+  subscriptionPlan    SubscriptionPlan?    @relation(fields: [subscriptionPlanId], references: [id])
+  members             TenantMember[]
+  cafes               Cafe[]
+  branches            Branch[]
+  memberships         Membership[]
+  qrTokens            QrToken[]
+  purchases           Purchase[]
+  loyaltyAccounts     LoyaltyAccount[]
+  loyaltyTransactions LoyaltyTransaction[]
+  rewards             Reward[]
+  rewardRedemptions   RewardRedemption[]
+  campaigns           Campaign[]
+  geofenceEvents      GeofenceEvent[]
+  notificationLogs    NotificationLog[]
+  userConsents        UserConsent[]
+  auditLogs           AuditLog[]
+
+  @@index([status])
+  @@map("tenants")
+}
+
+model TenantMember {
+  id        String             @id @default(uuid()) @db.Uuid
+  tenantId  String             @map("tenant_id") @db.Uuid
+  userId    String             @map("user_id") @db.Uuid
+  branchId  String?            @map("branch_id") @db.Uuid
+  role      TenantRole
+  status    TenantMemberStatus @default(ACTIVE)
+  createdAt DateTime           @default(now()) @map("created_at")
+  updatedAt DateTime           @updatedAt @map("updated_at")
+
+  tenant Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  branch Branch? @relation(fields: [branchId], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, userId])
+  @@index([tenantId, role])
+  @@index([userId])
+  @@map("tenant_members")
+}
+
+// ============================================================================
+// Cafes & Branches
+// ============================================================================
+
+model Cafe {
+  id          String     @id @default(uuid()) @db.Uuid
+  tenantId    String     @map("tenant_id") @db.Uuid
+  name        String
+  description String?
+  logoUrl     String?    @map("logo_url")
+  status      CafeStatus @default(ACTIVE)
+  createdAt   DateTime   @default(now()) @map("created_at")
+  updatedAt   DateTime   @updatedAt @map("updated_at")
+  deletedAt   DateTime?  @map("deleted_at")
+
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branches    Branch[]
+  loyaltyRule LoyaltyRule?
+  memberships Membership[]
+  purchases   Purchase[]
+  rewards     Reward[]
+  campaigns   Campaign[]
+
+  @@index([tenantId, status])
+  @@map("cafes")
+}
+
+model Branch {
+  id             String       @id @default(uuid()) @db.Uuid
+  tenantId       String       @map("tenant_id") @db.Uuid
+  cafeId         String       @map("cafe_id") @db.Uuid
+  name           String
+  address        String?
+  latitude       Decimal?     @db.Decimal(10, 7)
+  longitude      Decimal?     @db.Decimal(10, 7)
+  geofenceRadius Int          @default(200) @map("geofence_radius")
+  status         BranchStatus @default(ACTIVE)
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  deletedAt      DateTime?    @map("deleted_at")
+
+  tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe              Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  staffMembers      TenantMember[]
+  memberships       Membership[]
+  purchases         Purchase[]
+  rewardRedemptions RewardRedemption[]
+  geofenceEvents    GeofenceEvent[]
+
+  @@index([tenantId, cafeId])
+  @@index([cafeId, status])
+  @@map("branches")
+}
+
+model LoyaltyRule {
+  id               String   @id @default(uuid()) @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  cafeId           String   @unique @map("cafe_id") @db.Uuid
+  amountPerPoint   Decimal  @default(10) @map("amount_per_point") @db.Decimal(10, 2)
+  minRedeemPoints  Int      @default(50) @map("min_redeem_points")
+  pointsExpiryDays Int?     @map("points_expiry_days")
+  currency         String   @default("EGP")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  cafe Cafe @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+  @@map("loyalty_rules")
+}
+
+// ============================================================================
+// Memberships & QR Tokens
+// ============================================================================
+
+model Membership {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  cafeId           String           @map("cafe_id") @db.Uuid
+  branchId         String?          @map("branch_id") @db.Uuid
+  customerId       String           @map("customer_id") @db.Uuid
+  membershipNumber String           @map("membership_number")
+  status           MembershipStatus @default(ACTIVE)
+  joinedAt         DateTime         @default(now()) @map("joined_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
+  updatedAt        DateTime         @updatedAt @map("updated_at")
+
+  tenant            Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe              Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  branch            Branch?            @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  customer          User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  loyaltyAccount    LoyaltyAccount?
+  qrTokens          QrToken[]
+  purchases         Purchase[]
+  rewardRedemptions RewardRedemption[]
+  geofenceEvents    GeofenceEvent[]
+
+  @@unique([cafeId, customerId])
+  @@unique([tenantId, membershipNumber])
+  @@index([tenantId, status])
+  @@index([customerId])
+  @@map("memberships")
+}
+
+model QrToken {
+  id           String      @id @default(uuid()) @db.Uuid
+  tenantId     String      @map("tenant_id") @db.Uuid
+  membershipId String      @map("membership_id") @db.Uuid
+  tokenHash    String      @unique @map("token_hash")
+  tokenType    QrTokenType @default(CUSTOMER_MEMBERSHIP) @map("token_type")
+  expiresAt    DateTime?   @map("expires_at")
+  revokedAt    DateTime?   @map("revoked_at")
+  createdAt    DateTime    @default(now()) @map("created_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, membershipId])
+  @@map("qr_tokens")
+}
+
+// ============================================================================
+// Purchases, Loyalty Ledger & Rewards
+// ============================================================================
+
+model Purchase {
+  id             String         @id @default(uuid()) @db.Uuid
+  tenantId       String         @map("tenant_id") @db.Uuid
+  cafeId         String         @map("cafe_id") @db.Uuid
+  branchId       String         @map("branch_id") @db.Uuid
+  membershipId   String         @map("membership_id") @db.Uuid
+  cashierId      String         @map("cashier_id") @db.Uuid
+  amount         Decimal        @db.Decimal(12, 2)
+  currency       String         @default("EGP")
+  pointsEarned   Int            @map("points_earned")
+  status         PurchaseStatus @default(COMPLETED)
+  idempotencyKey String         @map("idempotency_key")
+  createdAt      DateTime       @default(now()) @map("created_at")
+  updatedAt      DateTime       @updatedAt @map("updated_at")
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe                Cafe                 @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  branch              Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  membership          Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  cashier             User                 @relation("CashierPurchases", fields: [cashierId], references: [id])
+  loyaltyTransactions LoyaltyTransaction[]
+
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, createdAt])
+  @@index([tenantId, branchId])
+  @@index([membershipId])
+  @@map("purchases")
+}
+
+model LoyaltyAccount {
+  id             String   @id @default(uuid()) @db.Uuid
+  tenantId       String   @map("tenant_id") @db.Uuid
+  membershipId   String   @unique @map("membership_id") @db.Uuid
+  pointsBalance  Int      @default(0) @map("points_balance")
+  lifetimePoints Int      @default(0) @map("lifetime_points")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @updatedAt @map("updated_at")
+
+  tenant       Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  membership   Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  transactions LoyaltyTransaction[]
+
+  @@index([tenantId])
+  @@map("loyalty_accounts")
+}
+
+model LoyaltyTransaction {
+  id                 String                 @id @default(uuid()) @db.Uuid
+  tenantId           String                 @map("tenant_id") @db.Uuid
+  loyaltyAccountId   String                 @map("loyalty_account_id") @db.Uuid
+  purchaseId         String?                @map("purchase_id") @db.Uuid
+  rewardRedemptionId String?                @map("reward_redemption_id") @db.Uuid
+  transactionType    LoyaltyTransactionType @map("transaction_type")
+  points             Int
+  balanceAfter       Int                    @map("balance_after")
+  description        String?
+  createdAt          DateTime               @default(now()) @map("created_at")
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  loyaltyAccount   LoyaltyAccount    @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
+  purchase         Purchase?         @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  rewardRedemption RewardRedemption? @relation(fields: [rewardRedemptionId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([loyaltyAccountId, createdAt])
+  @@map("loyalty_transactions")
+}
+
+model Reward {
+  id             String       @id @default(uuid()) @db.Uuid
+  tenantId       String       @map("tenant_id") @db.Uuid
+  cafeId         String       @map("cafe_id") @db.Uuid
+  name           String
+  description    String?
+  pointsRequired Int          @map("points_required")
+  status         RewardStatus @default(ACTIVE)
+  validFrom      DateTime?    @map("valid_from")
+  validUntil     DateTime?    @map("valid_until")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+  deletedAt      DateTime?    @map("deleted_at")
+
+  tenant      Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe        Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  redemptions RewardRedemption[]
+
+  @@index([tenantId, cafeId, status])
+  @@map("rewards")
+}
+
+model RewardRedemption {
+  id          String           @id @default(uuid()) @db.Uuid
+  tenantId    String           @map("tenant_id") @db.Uuid
+  membershipId String          @map("membership_id") @db.Uuid
+  rewardId    String           @map("reward_id") @db.Uuid
+  branchId    String?          @map("branch_id") @db.Uuid
+  cashierId   String?          @map("cashier_id") @db.Uuid
+  pointsSpent Int              @map("points_spent")
+  status      RedemptionStatus @default(COMPLETED)
+  redeemedAt  DateTime         @default(now()) @map("redeemed_at")
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  membership          Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  reward              Reward               @relation(fields: [rewardId], references: [id], onDelete: Cascade)
+  branch              Branch?              @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  cashier             User?                @relation("CashierRedemptions", fields: [cashierId], references: [id], onDelete: SetNull)
+  loyaltyTransactions LoyaltyTransaction[]
+
+  @@index([tenantId, redeemedAt])
+  @@index([membershipId])
+  @@map("reward_redemptions")
+}
+
+// ============================================================================
+// Campaigns, Geofencing, Notifications, Consents & Audit
+// ============================================================================
+
+model Campaign {
+  id            String         @id @default(uuid()) @db.Uuid
+  tenantId      String         @map("tenant_id") @db.Uuid
+  cafeId        String         @map("cafe_id") @db.Uuid
+  name          String
+  campaignType  CampaignType   @map("campaign_type")
+  title         String
+  message       String
+  status        CampaignStatus @default(DRAFT)
+  startsAt      DateTime?      @map("starts_at")
+  endsAt        DateTime?      @map("ends_at")
+  cooldownHours Int            @default(24) @map("cooldown_hours")
+  createdAt     DateTime       @default(now()) @map("created_at")
+  updatedAt     DateTime       @updatedAt @map("updated_at")
+  deletedAt     DateTime?      @map("deleted_at")
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe             Cafe              @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  notificationLogs NotificationLog[]
+
+  @@index([tenantId, cafeId, status])
+  @@map("campaigns")
+}
+
+model GeofenceEvent {
+  id           String              @id @default(uuid()) @db.Uuid
+  tenantId     String              @map("tenant_id") @db.Uuid
+  membershipId String              @map("membership_id") @db.Uuid
+  branchId     String              @map("branch_id") @db.Uuid
+  eventType    GeofenceEventType   @map("event_type")
+  occurredAt   DateTime            @map("occurred_at")
+  processedAt  DateTime?           @map("processed_at")
+  status       GeofenceEventStatus @default(RECEIVED)
+  createdAt    DateTime            @default(now()) @map("created_at")
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  branch     Branch     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, branchId, occurredAt])
+  @@index([membershipId, occurredAt])
+  @@map("geofence_events")
+}
+
+model NotificationLog {
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  userId           String           @map("user_id") @db.Uuid
+  campaignId       String?          @map("campaign_id") @db.Uuid
+  notificationType NotificationType @map("notification_type")
+  deliveryStatus   DeliveryStatus   @default(PENDING) @map("delivery_status")
+  sentAt           DateTime?        @map("sent_at")
+  errorMessage     String?          @map("error_message")
+  createdAt        DateTime         @default(now()) @map("created_at")
+
+  tenant   Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  campaign Campaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([userId, createdAt])
+  @@map("notification_logs")
+}
+
+model UserConsent {
+  id          String      @id @default(uuid()) @db.Uuid
+  userId      String      @map("user_id") @db.Uuid
+  tenantId    String      @map("tenant_id") @db.Uuid
+  consentType ConsentType @map("consent_type")
+  isGranted   Boolean     @default(false) @map("is_granted")
+  grantedAt   DateTime?   @map("granted_at")
+  revokedAt   DateTime?   @map("revoked_at")
+  createdAt   DateTime    @default(now()) @map("created_at")
+  updatedAt   DateTime    @updatedAt @map("updated_at")
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, tenantId, consentType])
+  @@index([tenantId, consentType])
+  @@map("user_consents")
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  tenantId   String?  @map("tenant_id") @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  action     String
+  entityType String   @map("entity_type")
+  entityId   String?  @map("entity_id")
+  metadata   Json?
+  ipAddress  String?  @map("ip_address")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  actor  User?   @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([entityType, entityId])
+  @@map("audit_logs")
+}

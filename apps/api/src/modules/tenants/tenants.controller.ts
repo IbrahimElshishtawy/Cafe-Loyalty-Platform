@@ -1,0 +1,89 @@
+import {
+  Body,
+  Controller,
+  Get,
+  Param,
+  ParseUUIDPipe,
+  Patch,
+  Post,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { TenantRole } from '@prisma/client';
+import {
+  AuthenticatedUser,
+  CurrentUser,
+} from '../../common/decorators/current-user.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { TenantId } from '../../common/decorators/tenant-id.decorator';
+import { PaginationQueryDto } from '../../common/dto/pagination.dto';
+import { RolesGuard } from '../../common/guards/roles.guard';
+import { TenantGuard } from '../../common/guards/tenant.guard';
+import {
+  AddTenantMemberDto,
+  CreateTenantDto,
+  UpdateTenantMemberDto,
+} from './dto/tenant.dto';
+import { TenantsService } from './tenants.service';
+
+@ApiTags('Tenants')
+@ApiBearerAuth()
+@Controller('tenants')
+export class TenantsController {
+  constructor(private readonly tenantsService: TenantsService) {}
+
+  @Post()
+  @ApiOperation({ summary: 'Create a new tenant (caller becomes OWNER)' })
+  create(@Body() dto: CreateTenantDto, @CurrentUser() user: AuthenticatedUser) {
+    return this.tenantsService.create(dto, user);
+  }
+
+  @Get()
+  @ApiOperation({ summary: 'List tenants accessible by current user' })
+  findAll(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.tenantsService.findAll(user, query);
+  }
+
+  @Get(':tenantId/members')
+  @UseGuards(TenantGuard, RolesGuard)
+  @Roles(TenantRole.OWNER, TenantRole.MANAGER)
+  @ApiHeader({ name: 'X-Tenant-Id', required: false })
+  @ApiOperation({ summary: 'List staff members of a tenant' })
+  listMembers(
+    @TenantId() tenantId: string,
+    @Query() query: PaginationQueryDto,
+  ) {
+    return this.tenantsService.listMembers(tenantId, query);
+  }
+
+  @Post(':tenantId/members')
+  @UseGuards(TenantGuard, RolesGuard)
+  @Roles(TenantRole.OWNER, TenantRole.MANAGER)
+  @ApiHeader({ name: 'X-Tenant-Id', required: false })
+  @ApiOperation({ summary: 'Add a staff member to a tenant' })
+  addMember(
+    @TenantId() tenantId: string,
+    @Body() dto: AddTenantMemberDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.tenantsService.addMember(tenantId, dto, user);
+  }
+
+  @Patch(':tenantId/members/:memberId')
+  @UseGuards(TenantGuard, RolesGuard)
+  @Roles(TenantRole.OWNER)
+  @ApiHeader({ name: 'X-Tenant-Id', required: false })
+  @ApiOperation({ summary: 'Update a tenant staff member role or status' })
+  updateMember(
+    @TenantId() tenantId: string,
+    @Param('memberId', ParseUUIDPipe) memberId: string,
+    @Body() dto: UpdateTenantMemberDto,
+    @CurrentUser() user: AuthenticatedUser,
+  ) {
+    return this.tenantsService.updateMember(tenantId, memberId, dto, user);
+  }
+}

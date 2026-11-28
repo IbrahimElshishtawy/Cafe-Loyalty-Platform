@@ -1,0 +1,17 @@
+{
+  "name": "cafe-loyalty-platform",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multi-Tenant Cafe Loyalty SaaS Platform Monorepo",
+  "scripts": {
+    "db:up": "docker compose up -d postgres",
+    "db:down": "docker compose down",
+    "api:dev": "npm --prefix apps/api run start:dev",
+    "api:build": "npm --prefix apps/api run build",
+    "api:test": "npm --prefix apps/api run test",
+    "api:test:e2e": "npm --prefix apps/api run test:e2e",
+    "prisma:generate": "npm --prefix apps/api run prisma:generate",
+    "prisma:migrate": "npm --prefix apps/api run prisma:migrate",
+    "prisma:seed": "npm --prefix apps/api run prisma:seed"
+  }
+}
