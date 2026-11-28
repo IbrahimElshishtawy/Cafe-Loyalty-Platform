@@ -15,11 +15,11 @@ import {
   AuthenticatedUser,
   CurrentUser,
 } from '../../common/decorators/current-user.decorator';
-import { Roles } from '../../common/decorators/roles.decorator';
+import { TenantRoles } from '../../common/decorators/roles.decorator';
 import { TenantId } from '../../common/decorators/tenant-id.decorator';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { RolesGuard } from '../../common/guards/roles.guard';
-import { TenantGuard } from '../../common/guards/tenant.guard';
+import { TenantIsolationGuard } from '../../common/guards/tenant-isolation.guard';
 import { CafesService } from './cafes.service';
 import { CreateCafeDto, UpdateCafeDto } from './dto/cafe.dto';
 
@@ -30,13 +30,13 @@ import { CreateCafeDto, UpdateCafeDto } from './dto/cafe.dto';
   required: true,
   description: 'Tenant UUID for multi-tenant isolation',
 })
-@UseGuards(TenantGuard, RolesGuard)
+@UseGuards(TenantIsolationGuard, RolesGuard)
 @Controller('cafes')
 export class CafesController {
   constructor(private readonly cafesService: CafesService) {}
 
   @Post()
-  @Roles(TenantRole.OWNER)
+  @TenantRoles(TenantRole.OWNER)
   @ApiOperation({ summary: 'Create a new cafe under the active tenant' })
   create(
     @TenantId() tenantId: string,
@@ -47,14 +47,14 @@ export class CafesController {
   }
 
   @Get()
-  @Roles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
+  @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
   @ApiOperation({ summary: 'List cafes belonging to the active tenant' })
   findAll(@TenantId() tenantId: string, @Query() query: PaginationQueryDto) {
     return this.cafesService.findAll(tenantId, query);
   }
 
   @Get(':cafeId')
-  @Roles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
+  @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
   @ApiOperation({ summary: 'Get cafe details by ID (tenant-isolated)' })
   findOne(
     @TenantId() tenantId: string,
@@ -64,7 +64,7 @@ export class CafesController {
   }
 
   @Patch(':cafeId')
-  @Roles(TenantRole.OWNER, TenantRole.MANAGER)
+  @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
   @ApiOperation({ summary: 'Update cafe details' })
   update(
     @TenantId() tenantId: string,

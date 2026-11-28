@@ -11,8 +11,8 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import {
   AuthenticatedUser,
   CurrentUser,
-} from '../../../common/decorators/current-user.decorator';
-import { Public } from '../../../common/decorators/roles.decorator';
+} from '../../common/decorators/current-user.decorator';
+import { Public } from '../../common/decorators/roles.decorator';
 import { AuthService } from './auth.service';
 import { LoginDto } from './dto/login.dto';
 import { LogoutDto, RefreshTokenDto } from './dto/refresh.dto';

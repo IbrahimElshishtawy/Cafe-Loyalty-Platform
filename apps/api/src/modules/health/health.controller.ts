@@ -1,6 +1,6 @@
 import { Controller, Get } from '@nestjs/common';
-import { ApiTags } from '@nestjs/swagger';
-import { Public } from '../../common/decorators/public.decorator';
+import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Public } from '../../common/decorators/roles.decorator';
 import { PrismaService } from '../../database/prisma.service';
 
 @ApiTags('Health')
@@ -10,6 +10,7 @@ export class HealthController {
 
   @Public()
   @Get()
+  @ApiOperation({ summary: 'API & database liveness check' })
   async check() {
     await this.prisma.$queryRaw`SELECT 1`;
     return {

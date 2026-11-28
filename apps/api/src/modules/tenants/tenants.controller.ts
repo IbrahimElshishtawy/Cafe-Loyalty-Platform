@@ -15,11 +15,11 @@ import {
   AuthenticatedUser,
   CurrentUser,
 } from '../../common/decorators/current-user.decorator';
-import { Roles } from '../../common/decorators/roles.decorator';
+import { TenantRoles } from '../../common/decorators/roles.decorator';
 import { TenantId } from '../../common/decorators/tenant-id.decorator';
 import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { RolesGuard } from '../../common/guards/roles.guard';
-import { TenantGuard } from '../../common/guards/tenant.guard';
+import { TenantIsolationGuard } from '../../common/guards/tenant-isolation.guard';
 import {
   AddTenantMemberDto,
   CreateTenantDto,
@@ -49,8 +49,8 @@ export class TenantsController {
   }
 
   @Get(':tenantId/members')
-  @UseGuards(TenantGuard, RolesGuard)
-  @Roles(TenantRole.OWNER, TenantRole.MANAGER)
+  @UseGuards(TenantIsolationGuard, RolesGuard)
+  @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
   @ApiHeader({ name: 'X-Tenant-Id', required: false })
   @ApiOperation({ summary: 'List staff members of a tenant' })
   listMembers(
@@ -61,8 +61,8 @@ export class TenantsController {
   }
 
   @Post(':tenantId/members')
-  @UseGuards(TenantGuard, RolesGuard)
-  @Roles(TenantRole.OWNER, TenantRole.MANAGER)
+  @UseGuards(TenantIsolationGuard, RolesGuard)
+  @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
   @ApiHeader({ name: 'X-Tenant-Id', required: false })
   @ApiOperation({ summary: 'Add a staff member to a tenant' })
   addMember(
@@ -74,8 +74,8 @@ export class TenantsController {
   }
 
   @Patch(':tenantId/members/:memberId')
-  @UseGuards(TenantGuard, RolesGuard)
-  @Roles(TenantRole.OWNER)
+  @UseGuards(TenantIsolationGuard, RolesGuard)
+  @TenantRoles(TenantRole.OWNER)
   @ApiHeader({ name: 'X-Tenant-Id', required: false })
   @ApiOperation({ summary: 'Update a tenant staff member role or status' })
   updateMember(

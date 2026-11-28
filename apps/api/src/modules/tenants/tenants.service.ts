@@ -149,10 +149,17 @@ export class TenantsService {
   ) {
     if (
       dto.role === TenantRole.OWNER &&
-      actor.tenantRole !== TenantRole.OWNER &&
       actor.platformRole !== PlatformRole.SUPER_ADMIN
     ) {
-      throw new ForbiddenException('Only a tenant OWNER can assign OWNER role');
+      const actorMember = await this.prisma.tenantMember.findUnique({
+        where: { tenantId_userId: { tenantId, userId: actor.id } },
+        select: { role: true },
+      });
+      if (actorMember?.role !== TenantRole.OWNER) {
+        throw new ForbiddenException(
+          'Only a tenant OWNER can assign OWNER role',
+        );
+      }
     }
 
     const identifier = dto.identifier.trim();
