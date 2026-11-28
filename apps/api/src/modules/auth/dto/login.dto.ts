@@ -9,13 +9,13 @@ export class LoginDto {
   @IsString()
   @MinLength(3)
   @MaxLength(150)
-  identifier: string;
+  identifier: string | undefined;
 
   @ApiProperty({ example: 'Owner123456!' })
   @IsString()
   @MinLength(8)
   @MaxLength(72)
-  password: string;
+  password: string | undefined;
 
   @ApiPropertyOptional({ example: 'Chrome macOS' })
   @IsOptional()
