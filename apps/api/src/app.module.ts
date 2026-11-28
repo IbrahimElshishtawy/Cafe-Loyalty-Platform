@@ -10,7 +10,10 @@ import { AuthModule } from './modules/auth/auth.module';
 import { BranchesModule } from './modules/branches/branches.module';
 import { CafesModule } from './modules/cafes/cafes.module';
 import { HealthModule } from './modules/health/health.module';
+import { MembershipsModule } from './modules/memberships/memberships.module';
+import { QrModule } from './modules/qr/qr.module';
 import { TenantsModule } from './modules/tenants/tenants.module';
+import { VisitsModule } from './modules/visits/visits.module';
 
 @Module({
   imports: [
@@ -34,6 +37,9 @@ import { TenantsModule } from './modules/tenants/tenants.module';
     TenantsModule,
     CafesModule,
     BranchesModule,
+    MembershipsModule,
+    QrModule,
+    VisitsModule,
   ],
   providers: [
     {

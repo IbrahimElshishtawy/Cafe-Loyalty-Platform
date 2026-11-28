@@ -55,12 +55,35 @@ enum BranchStatus {
 enum MembershipStatus {
   ACTIVE
   SUSPENDED
+  DEACTIVATED
   REVOKED
 }
 
 enum QrTokenType {
   CUSTOMER_MEMBERSHIP
   BRANCH_JOIN
+  BRANCH_STATIC
+  CUSTOMER_STATIC
+}
+
+enum VisitStatus {
+  PENDING_CONFIRMATION
+  CONFIRMED
+  EXPIRED
+  CANCELLED
+}
+
+enum VisitSource {
+  BRANCH_QR_SCAN
+  MANUAL_STAFF
+}
+
+enum VisitEventType {
+  INITIATED
+  CONFIRMED
+  EXPIRED
+  CANCELLED
+  CONFIRMATION_REJECTED
 }
 
 enum PurchaseStatus {
@@ -134,6 +157,7 @@ enum ConsentType {
   PUSH_NOTIFICATIONS
   LOCATION_MARKETING
   BACKGROUND_LOCATION
+  ANALYTICS_TRACKING
 }
 
 // ============================================================================
@@ -152,15 +176,19 @@ model User {
   updatedAt    DateTime     @updatedAt @map("updated_at")
   deletedAt    DateTime?    @map("deleted_at")
 
-  refreshTokens     RefreshToken[]
-  deviceTokens      DeviceToken[]
-  tenantMemberships TenantMember[]
-  memberships       Membership[]
-  cashierPurchases  Purchase[]         @relation("CashierPurchases")
+  refreshTokens      RefreshToken[]
+  deviceTokens       DeviceToken[]
+  tenantMemberships  TenantMember[]
+  memberships        Membership[]
+  qrTokens           QrToken[]
+  customerVisits     CustomerVisit[]    @relation("CustomerVisits")
+  confirmedVisits    CustomerVisit[]    @relation("CashierConfirmedVisits")
+  visitEvents        VisitEvent[]
+  cashierPurchases   Purchase[]         @relation("CashierPurchases")
   cashierRedemptions RewardRedemption[] @relation("CashierRedemptions")
-  notificationLogs  NotificationLog[]
-  consents          UserConsent[]
-  auditLogs         AuditLog[]
+  notificationLogs   NotificationLog[]
+  consents           UserConsent[]
+  auditLogs          AuditLog[]
 
   @@index([status])
   @@map("users")
@@ -236,6 +264,8 @@ model Tenant {
   branches            Branch[]
   memberships         Membership[]
   qrTokens            QrToken[]
+  customerVisits      CustomerVisit[]
+  visitEvents         VisitEvent[]
   purchases           Purchase[]
   loyaltyAccounts     LoyaltyAccount[]
   loyaltyTransactions LoyaltyTransaction[]
@@ -288,9 +318,10 @@ model Cafe {
 
   tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   branches    Branch[]
-  loyaltyRule LoyaltyRule?
-  memberships Membership[]
-  purchases   Purchase[]
+  loyaltyRule    LoyaltyRule?
+  memberships    Membership[]
+  customerVisits CustomerVisit[]
+  purchases      Purchase[]
   rewards     Reward[]
   campaigns   Campaign[]
 
@@ -316,6 +347,8 @@ model Branch {
   cafe              Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
   staffMembers      TenantMember[]
   memberships       Membership[]
+  qrTokens          QrToken[]
+  customerVisits    CustomerVisit[]
   purchases         Purchase[]
   rewardRedemptions RewardRedemption[]
   geofenceEvents    GeofenceEvent[]
@@ -364,6 +397,7 @@ model Membership {
   customer          User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
   loyaltyAccount    LoyaltyAccount?
   qrTokens          QrToken[]
+  customerVisits    CustomerVisit[]
   purchases         Purchase[]
   rewardRedemptions RewardRedemption[]
   geofenceEvents    GeofenceEvent[]
@@ -376,20 +410,86 @@ model Membership {
 }
 
 model QrToken {
-  id           String      @id @default(uuid()) @db.Uuid
-  tenantId     String      @map("tenant_id") @db.Uuid
-  membershipId String      @map("membership_id") @db.Uuid
-  tokenHash    String      @unique @map("token_hash")
-  tokenType    QrTokenType @default(CUSTOMER_MEMBERSHIP) @map("token_type")
-  expiresAt    DateTime?   @map("expires_at")
-  revokedAt    DateTime?   @map("revoked_at")
-  createdAt    DateTime    @default(now()) @map("created_at")
+  id              String      @id @default(uuid()) @db.Uuid
+  tenantId        String?     @map("tenant_id") @db.Uuid
+  membershipId    String?     @map("membership_id") @db.Uuid
+  branchId        String?     @map("branch_id") @db.Uuid
+  customerId      String?     @map("customer_id") @db.Uuid
+  tokenHash       String      @unique @map("token_hash")
+  tokenCiphertext String?     @map("token_ciphertext")
+  tokenType       QrTokenType @default(CUSTOMER_STATIC) @map("token_type")
+  isActive        Boolean     @default(true) @map("is_active")
+  expiresAt       DateTime?   @map("expires_at")
+  revokedAt       DateTime?   @map("revoked_at")
+  revokedById     String?     @map("revoked_by_id") @db.Uuid
+  createdAt       DateTime    @default(now()) @map("created_at")
 
-  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  membership Membership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  tenant     Tenant?     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  membership Membership? @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  branch     Branch?     @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  customer   User?       @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   @@index([tenantId, membershipId])
+  @@index([branchId, tokenType, isActive])
+  @@index([customerId, tokenType, isActive])
   @@map("qr_tokens")
+}
+
+// ============================================================================
+// Customer Visit Tracking (Phase 2)
+// ============================================================================
+
+model CustomerVisit {
+  id                   String      @id @default(uuid()) @db.Uuid
+  tenantId             String      @map("tenant_id") @db.Uuid
+  cafeId               String      @map("cafe_id") @db.Uuid
+  branchId             String      @map("branch_id") @db.Uuid
+  customerId           String      @map("customer_id") @db.Uuid
+  membershipId         String?     @map("membership_id") @db.Uuid
+  status               VisitStatus @default(PENDING_CONFIRMATION)
+  source               VisitSource @default(BRANCH_QR_SCAN)
+  initiatedAt          DateTime    @default(now()) @map("initiated_at")
+  expiresAt            DateTime    @map("expires_at")
+  confirmedAt          DateTime?   @map("confirmed_at")
+  confirmedByCashierId String?     @map("confirmed_by_cashier_id") @db.Uuid
+  cancelledAt          DateTime?   @map("cancelled_at")
+  cancelledById        String?     @map("cancelled_by_id") @db.Uuid
+  cancelReason         String?     @map("cancel_reason")
+  createdAt            DateTime    @default(now()) @map("created_at")
+  updatedAt            DateTime    @updatedAt @map("updated_at")
+
+  tenant             Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe               Cafe         @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  branch             Branch       @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  customer           User         @relation("CustomerVisits", fields: [customerId], references: [id], onDelete: Cascade)
+  membership         Membership?  @relation(fields: [membershipId], references: [id], onDelete: SetNull)
+  confirmedByCashier User?        @relation("CashierConfirmedVisits", fields: [confirmedByCashierId], references: [id], onDelete: SetNull)
+  events             VisitEvent[]
+
+  @@index([tenantId, status, confirmedAt])
+  @@index([tenantId, cafeId, status])
+  @@index([tenantId, branchId, status])
+  @@index([customerId, status, initiatedAt])
+  @@index([branchId, customerId, status])
+  @@map("customer_visits")
+}
+
+model VisitEvent {
+  id        String         @id @default(uuid()) @db.Uuid
+  visitId   String         @map("visit_id") @db.Uuid
+  tenantId  String         @map("tenant_id") @db.Uuid
+  actorId   String?        @map("actor_id") @db.Uuid
+  eventType VisitEventType @map("event_type")
+  metadata  Json?
+  createdAt DateTime       @default(now()) @map("created_at")
+
+  visit  CustomerVisit @relation(fields: [visitId], references: [id], onDelete: Cascade)
+  tenant Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  actor  User?         @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([visitId, createdAt])
+  @@index([tenantId, createdAt])
+  @@map("visit_events")
 }
 
 // ============================================================================
