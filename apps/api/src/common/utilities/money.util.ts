@@ -10,16 +10,17 @@ export function toMinorUnits(value: string | number | Prisma.Decimal): bigint {
   const str =
     value instanceof Prisma.Decimal ? value.toFixed(2) : String(value).trim();
 
-  if (!/^-?\d+(\.\d+)?$/.test(str)) {
-    throw new Error(`Invalid monetary amount: ${str}`);
+  if (!/^-?\d+(\.\d{1,2})?$/.test(str)) {
+    throw new Error(
+      `Invalid monetary amount (up to 2 decimal places allowed): ${str}`,
+    );
   }
 
   const negative = str.startsWith('-');
   const unsigned = negative ? str.slice(1) : str;
   const [wholePart, rawFrac = ''] = unsigned.split('.');
 
-  // Truncate/pad strictly to 2 decimal places (reject >2 decimal precision drift)
-  const fracPart = rawFrac.padEnd(2, '0').slice(0, 2);
+  const fracPart = rawFrac.padEnd(2, '0');
   const minor = BigInt(wholePart) * SCALE + BigInt(fracPart);
   return negative ? -minor : minor;
 }

@@ -5,7 +5,7 @@ export class RefreshTokenDto {
   @ApiProperty()
   @IsString()
   @MinLength(20)
-  refreshToken: string | undefined;
+  refreshToken!: string;
 }
 
 export class LogoutDto {

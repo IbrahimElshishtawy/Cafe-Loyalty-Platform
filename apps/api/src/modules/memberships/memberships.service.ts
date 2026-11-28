@@ -211,6 +211,21 @@ export class MembershipsService {
         },
       });
       if (staff && staff.status === TenantMemberStatus.ACTIVE) {
+        if (staff.branchId) {
+          const staffBranch = await this.prisma.branch.findFirst({
+            where: {
+              id: staff.branchId,
+              tenantId: membership.tenantId,
+              deletedAt: null,
+            },
+            select: { cafeId: true },
+          });
+          if (!staffBranch || staffBranch.cafeId !== membership.cafeId) {
+            throw new ForbiddenException(
+              'You do not have access to this cafe membership',
+            );
+          }
+        }
         return membership;
       }
     }

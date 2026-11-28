@@ -13,7 +13,7 @@ export class RegisterDto {
   @IsString()
   @MinLength(2)
   @MaxLength(120)
-  fullName: string | undefined;
+  fullName!: string;
 
   @ApiPropertyOptional({ example: 'ahmed@example.com' })
   @IsOptional()
@@ -32,7 +32,7 @@ export class RegisterDto {
   @IsString()
   @MinLength(8)
   @MaxLength(72)
-  password: string | undefined;
+  password!: string;
 
   @ApiPropertyOptional({ example: 'Flutter iOS 18' })
   @IsOptional()

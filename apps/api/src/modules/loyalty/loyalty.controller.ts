@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -47,8 +48,15 @@ export class LoyaltyController {
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateLoyaltyProgramDto,
+    @Req() req: any,
   ) {
-    return this.loyaltyService.createProgram(tenantId, user.id, dto);
+    return this.loyaltyService.createProgram(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      dto,
+    );
   }
 
   @Get('programs/cafe/:cafeId')
@@ -58,9 +66,17 @@ export class LoyaltyController {
   @ApiOperation({ summary: 'Get cafe loyalty programs and version history' })
   getCafePrograms(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
+    @Req() req: any,
   ) {
-    return this.loyaltyService.getCafePrograms(tenantId, cafeId);
+    return this.loyaltyService.getCafePrograms(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+    );
   }
 
   @Patch('programs/:programId')
@@ -68,15 +84,24 @@ export class LoyaltyController {
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
   @ApiOperation({
-    summary: 'Update cafe loyalty program configuration or type (versioned)',
+    summary:
+      'Update cafe loyalty program configuration or type (versioned with optimistic locking)',
   })
   updateProgram(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Param('programId', ParseUUIDPipe) programId: string,
     @Body() dto: UpdateLoyaltyProgramDto,
+    @Req() req: any,
   ) {
-    return this.loyaltyService.updateProgram(tenantId, user.id, programId, dto);
+    return this.loyaltyService.updateProgram(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      programId,
+      dto,
+    );
   }
 
   @Patch('programs/:programId/status')
@@ -89,10 +114,13 @@ export class LoyaltyController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('programId', ParseUUIDPipe) programId: string,
     @Body() dto: UpdateLoyaltyProgramStatusDto,
+    @Req() req: any,
   ) {
     return this.loyaltyService.updateProgramStatus(
       tenantId,
-      user.id,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
       programId,
       dto,
     );
@@ -101,7 +129,7 @@ export class LoyaltyController {
   @Get('status/cafe/:cafeId')
   @ApiOperation({
     summary:
-      'Get authenticated customer loyalty status (points, visits, spending) isolated to one cafe',
+      'Get authenticated customer loyalty status (unexpired points, visits, spending) isolated to one cafe',
   })
   getMyStatusForCafe(
     @CurrentUser() user: AuthenticatedUser,
@@ -136,11 +164,16 @@ export class LoyaltyController {
   })
   getCustomerStatusForStaff(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Param('customerId', ParseUUIDPipe) customerId: string,
+    @Req() req: any,
   ) {
     return this.loyaltyService.getCustomerLoyaltyStatusForStaff(
       tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
       cafeId,
       customerId,
     );

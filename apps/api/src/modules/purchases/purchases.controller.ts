@@ -79,10 +79,19 @@ export class PurchasesController {
   @ApiOperation({ summary: 'List cafe purchases with pagination (tenant-isolated)' })
   listCafePurchases(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: ListPurchasesQueryDto,
+    @Req() req: any,
   ) {
-    return this.purchasesService.listCafePurchases(tenantId, cafeId, query);
+    return this.purchasesService.listCafePurchases(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 
   @Get(':purchaseId')
@@ -106,17 +115,20 @@ export class PurchasesController {
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
   @ApiOperation({
     summary:
-      'Refund a completed purchase and append atomic loyalty reversal entries (OWNER/MANAGER only)',
+      'Full refund of a completed purchase with atomic loyalty reversal (OWNER/MANAGER only; partial refunds are not supported in v1)',
   })
   refundPurchase(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Param('purchaseId', ParseUUIDPipe) purchaseId: string,
     @Body() dto: RefundPurchaseDto,
+    @Req() req: any,
   ) {
     return this.purchasesService.refundPurchase(
       tenantId,
-      user.id,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
       purchaseId,
       dto,
     );

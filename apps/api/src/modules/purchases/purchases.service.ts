@@ -6,8 +6,6 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
-  BranchStatus,
-  CafeStatus,
   LoyaltyProgramStatus,
   LoyaltyProgramType,
   LoyaltyProgressEventType,
@@ -22,6 +20,11 @@ import {
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { buildPaginatedResult } from '../../common/dto/pagination.dto';
 import {
+  StaffAuthorizationService,
+  runWithTxRetry,
+} from '../../common/services/staff-authorization.service';
+import { sha256 } from '../../common/utilities/crypto.util';
+import {
   fromMinorUnits,
   toMinorUnits,
   toPrismaDecimal,
@@ -32,6 +35,7 @@ import {
   LoyaltyCalculationResult,
   LoyaltyEngineService,
 } from '../loyalty/loyalty-engine.service';
+import { LoyaltyExpirationService } from '../loyalty/loyalty-expiration.service';
 import { QrService } from '../qr/qr.service';
 import {
   CreatePurchaseDto,
@@ -43,8 +47,10 @@ import {
 export class PurchasesService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly qrService: QrService,
     private readonly loyaltyEngine: LoyaltyEngineService,
+    private readonly expirationService: LoyaltyExpirationService,
     private readonly auditService: AuditService,
   ) {}
 
@@ -61,14 +67,16 @@ export class PurchasesService {
       );
     }
 
-    // 1. Validate decimal-safe monetary amounts
+    // 1. Validate decimal-safe monetary amounts (strict <= 2 decimal places)
     let grossMinor: bigint;
     let discountMinor: bigint;
     try {
       grossMinor = toMinorUnits(dto.grossAmount);
       discountMinor = toMinorUnits(dto.discountAmount ?? '0.00');
     } catch {
-      throw new BadRequestException('Invalid monetary amount format');
+      throw new BadRequestException(
+        'Invalid monetary amount format (up to 2 decimal places allowed)',
+      );
     }
 
     if (grossMinor <= 0n) {
@@ -83,56 +91,18 @@ export class PurchasesService {
       );
     }
     const netEligibleMinor = grossMinor - discountMinor;
+    const currency = (dto.currency ?? 'EGP').trim().toUpperCase();
 
-    // 2. Idempotency fast-path check
-    const existing = await this.prisma.purchase.findUnique({
-      where: {
-        tenantId_idempotencyKey: {
-          tenantId,
-          idempotencyKey: dto.idempotencyKey,
-        },
-      },
-      include: {
-        branch: { select: { id: true, name: true } },
-        cafe: { select: { id: true, name: true } },
-      },
-    });
-    if (existing) {
-      return {
-        purchase: existing,
-        idempotentReplay: true,
-      };
-    }
+    // 2. Enforce branch, cafe & staff authorization BEFORE idempotency lookup!
+    const branch = await this.staffAuth.assertBranchAccess(
+      cashier,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      dto.branchId,
+    );
 
-    // 3. Validate branch & cafe ownership and status
-    const branch = await this.prisma.branch.findFirst({
-      where: { id: dto.branchId, tenantId, deletedAt: null },
-      include: { cafe: true },
-    });
-    if (!branch) {
-      throw new NotFoundException('Branch not found in this tenant');
-    }
-    if (
-      branch.status !== BranchStatus.ACTIVE ||
-      branch.cafe.deletedAt ||
-      branch.cafe.status !== CafeStatus.ACTIVE
-    ) {
-      throw new ForbiddenException('Branch or cafe is currently inactive');
-    }
-
-    // 4. Enforce branch authorization for cashiers
-    if (
-      cashier.platformRole !== PlatformRole.SUPER_ADMIN &&
-      staffRole === TenantRole.CASHIER &&
-      staffBranchId &&
-      staffBranchId !== branch.id
-    ) {
-      throw new ForbiddenException(
-        'Cashier is not authorized to record purchases at this branch',
-      );
-    }
-
-    // 5. Resolve customer & verify active cafe membership
+    // 3. Resolve customer & verify active cafe membership
     let customerId = dto.customerId;
     if (dto.customerQrCode) {
       const customer = await this.qrService.resolveCustomerByQrOrThrow(
@@ -155,29 +125,97 @@ export class PurchasesService {
       );
     }
 
-    // 6. Load cafe's independent ACTIVE loyalty program & calculate earning
-    const activeProgram = await this.prisma.loyaltyProgram.findFirst({
+    // 4. Cafe-scoped idempotency with request payload fingerprinting
+    const requestHash = sha256(
+      JSON.stringify({
+        branchId: branch.id,
+        customerId: customerId!,
+        grossAmount: fromMinorUnits(grossMinor),
+        discountAmount: fromMinorUnits(discountMinor),
+        currency,
+      }),
+    );
+
+    const existing = await this.prisma.purchase.findUnique({
       where: {
-        tenantId,
-        cafeId: branch.cafeId,
-        status: LoyaltyProgramStatus.ACTIVE,
+        cafeId_idempotencyKey: {
+          cafeId: branch.cafeId,
+          idempotencyKey: dto.idempotencyKey,
+        },
+      },
+      include: {
+        branch: { select: { id: true, name: true } },
+        cafe: { select: { id: true, name: true } },
       },
     });
-
-    const now = new Date();
-    let calc: LoyaltyCalculationResult | null = null;
-    if (activeProgram) {
-      calc = this.loyaltyEngine.calculateForPurchase(activeProgram, {
-        netEligibleMinor,
-        now,
-      });
+    if (existing) {
+      if (existing.requestHash && existing.requestHash !== requestHash) {
+        throw new ConflictException(
+          'Idempotency key already used with different request parameters',
+        );
+      }
+      return {
+        purchase: existing,
+        idempotentReplay: true,
+      };
     }
 
-    const currency = (dto.currency ?? 'EGP').trim().toUpperCase();
+    const now = new Date();
 
-    // 7. Atomic DB transaction: purchase + wallet/progress + append-only ledger
-    try {
-      const result = await this.prisma.$transaction(async (tx) => {
+    // 5. Atomic DB transaction serialized by canonical lock on memberships row
+    const result = await runWithTxRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        // Canonical per-(customer, cafe) lock serializes concurrent purchases, refunds & redemptions
+        await tx.$queryRaw`
+          SELECT "id" FROM "memberships" WHERE "id" = ${membership.id}::uuid FOR UPDATE
+        `;
+
+        // Re-check cafe-scoped idempotency inside lock
+        const lockedReplay = await tx.purchase.findUnique({
+          where: {
+            cafeId_idempotencyKey: {
+              cafeId: branch.cafeId,
+              idempotencyKey: dto.idempotencyKey,
+            },
+          },
+          include: {
+            branch: { select: { id: true, name: true } },
+            cafe: { select: { id: true, name: true } },
+          },
+        });
+        if (lockedReplay) {
+          if (
+            lockedReplay.requestHash &&
+            lockedReplay.requestHash !== requestHash
+          ) {
+            throw new ConflictException(
+              'Idempotency key already used with different request parameters',
+            );
+          }
+          return {
+            purchase: lockedReplay,
+            idempotentReplay: true,
+            loyaltyOutcome: null,
+          };
+        }
+
+        // Load cafe's ACTIVE loyalty program inside transaction
+        const activeProgram = await tx.loyaltyProgram.findFirst({
+          where: {
+            tenantId,
+            cafeId: branch.cafeId,
+            status: LoyaltyProgramStatus.ACTIVE,
+          },
+        });
+
+        let calc: LoyaltyCalculationResult | null = null;
+        if (activeProgram) {
+          calc = this.loyaltyEngine.calculateForPurchase(activeProgram, {
+            netEligibleMinor,
+            now,
+          });
+        }
+
         const purchase = await tx.purchase.create({
           data: {
             tenantId,
@@ -200,6 +238,7 @@ export class PurchasesService {
               | undefined,
             status: PurchaseStatus.COMPLETED,
             idempotencyKey: dto.idempotencyKey,
+            requestHash,
             completedAt: now,
           },
           include: {
@@ -217,30 +256,54 @@ export class PurchasesService {
           calc.programType === LoyaltyProgramType.POINTS_BASED &&
           calc.pointsEarned > 0
         ) {
-          const account = await tx.loyaltyAccount.upsert({
+          let account = await tx.loyaltyAccount.findUnique({
             where: {
               cafeId_customerId: {
                 cafeId: branch.cafeId,
                 customerId: customerId!,
               },
             },
-            create: {
-              tenantId,
-              cafeId: branch.cafeId,
-              customerId: customerId!,
-              membershipId: membership.id,
-              pointsBalance: calc.pointsEarned,
-              lifetimePoints: calc.pointsEarned,
-            },
-            update: {
-              pointsBalance: { increment: calc.pointsEarned },
-              lifetimePoints: { increment: calc.pointsEarned },
-            },
           });
+
+          let previousBalance = 0;
+          if (!account) {
+            account = await tx.loyaltyAccount.create({
+              data: {
+                tenantId,
+                cafeId: branch.cafeId,
+                customerId: customerId!,
+                membershipId: membership.id,
+                pointsBalance: calc.pointsEarned,
+                lifetimePoints: calc.pointsEarned,
+              },
+            });
+          } else {
+            // Settle any expired buckets before crediting new points
+            previousBalance =
+              await this.expirationService.settleExpiredBuckets(
+                tx,
+                account,
+                now,
+              );
+            account = await tx.loyaltyAccount.update({
+              where: { id: account.id },
+              data: {
+                pointsBalance: { increment: calc.pointsEarned },
+                lifetimePoints: { increment: calc.pointsEarned },
+              },
+            });
+          }
 
           updatedPointsBalance = account.pointsBalance;
 
-          await tx.loyaltyTransaction.create({
+          // If customer had a negative recovery deficit, absorb earned points toward deficit
+          const absorbedDeficit =
+            previousBalance < 0
+              ? Math.min(calc.pointsEarned, Math.abs(previousBalance))
+              : 0;
+          const bucketRemaining = calc.pointsEarned - absorbedDeficit;
+
+          const earnTx = await tx.loyaltyTransaction.create({
             data: {
               tenantId,
               cafeId: branch.cafeId,
@@ -254,7 +317,22 @@ export class PurchasesService {
               metadata: {
                 programVersion: calc.programVersion,
                 netEligibleAmount: fromMinorUnits(netEligibleMinor),
+                ...(absorbedDeficit > 0 ? { absorbedDeficit } : {}),
               },
+              expiresAt: calc.pointsExpiresAt,
+            },
+          });
+
+          await tx.loyaltyPointBucket.create({
+            data: {
+              tenantId,
+              cafeId: branch.cafeId,
+              customerId: customerId!,
+              loyaltyAccountId: account.id,
+              earnTransactionId: earnTx.id,
+              purchaseId: purchase.id,
+              initialPoints: calc.pointsEarned,
+              remainingPoints: bucketRemaining,
               expiresAt: calc.pointsExpiresAt,
             },
           });
@@ -265,26 +343,35 @@ export class PurchasesService {
           calc.programType === LoyaltyProgramType.VISITS_BASED &&
           calc.visitsEarned > 0
         ) {
-          const progress = await tx.customerLoyaltyProgress.upsert({
+          let progress = await tx.customerLoyaltyProgress.findUnique({
             where: {
               cafeId_customerId: {
                 cafeId: branch.cafeId,
                 customerId: customerId!,
               },
             },
-            create: {
-              tenantId,
-              cafeId: branch.cafeId,
-              customerId: customerId!,
-              membershipId: membership.id,
-              qualifyingVisitsCount: calc.visitsEarned,
-              lifetimeQualifyingVisits: calc.visitsEarned,
-            },
-            update: {
-              qualifyingVisitsCount: { increment: calc.visitsEarned },
-              lifetimeQualifyingVisits: { increment: calc.visitsEarned },
-            },
           });
+
+          if (!progress) {
+            progress = await tx.customerLoyaltyProgress.create({
+              data: {
+                tenantId,
+                cafeId: branch.cafeId,
+                customerId: customerId!,
+                membershipId: membership.id,
+                qualifyingVisitsCount: calc.visitsEarned,
+                lifetimeQualifyingVisits: calc.visitsEarned,
+              },
+            });
+          } else {
+            progress = await tx.customerLoyaltyProgress.update({
+              where: { id: progress.id },
+              data: {
+                qualifyingVisitsCount: { increment: calc.visitsEarned },
+                lifetimeQualifyingVisits: { increment: calc.visitsEarned },
+              },
+            });
+          }
 
           updatedVisitsCount = progress.qualifyingVisitsCount;
 
@@ -300,7 +387,8 @@ export class PurchasesService {
               spendingDelta: toPrismaDecimal(0n),
               visitsAfter: progress.qualifyingVisitsCount,
               spendingAfter: progress.qualifyingSpendingAmount,
-              description: 'Qualifying purchase counted toward visit loyalty progress',
+              description:
+                'Qualifying purchase counted toward visit loyalty progress',
               metadata: {
                 programVersion: calc.programVersion,
                 netEligibleAmount: fromMinorUnits(netEligibleMinor),
@@ -315,26 +403,35 @@ export class PurchasesService {
           calc.spendingEarnedMinor > 0n
         ) {
           const spendingDec = toPrismaDecimal(calc.spendingEarnedMinor);
-          const progress = await tx.customerLoyaltyProgress.upsert({
+          let progress = await tx.customerLoyaltyProgress.findUnique({
             where: {
               cafeId_customerId: {
                 cafeId: branch.cafeId,
                 customerId: customerId!,
               },
             },
-            create: {
-              tenantId,
-              cafeId: branch.cafeId,
-              customerId: customerId!,
-              membershipId: membership.id,
-              qualifyingSpendingAmount: spendingDec,
-              lifetimeQualifyingSpending: spendingDec,
-            },
-            update: {
-              qualifyingSpendingAmount: { increment: spendingDec },
-              lifetimeQualifyingSpending: { increment: spendingDec },
-            },
           });
+
+          if (!progress) {
+            progress = await tx.customerLoyaltyProgress.create({
+              data: {
+                tenantId,
+                cafeId: branch.cafeId,
+                customerId: customerId!,
+                membershipId: membership.id,
+                qualifyingSpendingAmount: spendingDec,
+                lifetimeQualifyingSpending: spendingDec,
+              },
+            });
+          } else {
+            progress = await tx.customerLoyaltyProgress.update({
+              where: { id: progress.id },
+              data: {
+                qualifyingSpendingAmount: { increment: spendingDec },
+                lifetimeQualifyingSpending: { increment: spendingDec },
+              },
+            });
+          }
 
           updatedSpendingAmount = progress.qualifyingSpendingAmount.toFixed(2);
 
@@ -377,8 +474,10 @@ export class PurchasesService {
               }
             : null,
         };
-      });
+      }),
+    );
 
+    if (!result.idempotentReplay) {
       await this.auditService.log({
         tenantId,
         actorId: cashier.id,
@@ -390,124 +489,107 @@ export class PurchasesService {
           branchId: branch.id,
           customerId,
           netEligibleAmount: fromMinorUnits(netEligibleMinor),
-          pointsEarned: calc?.pointsEarned ?? 0,
+          pointsEarned: result.purchase.pointsEarned,
         },
       });
-
-      return result;
-    } catch (error) {
-      if (
-        error instanceof Prisma.PrismaClientKnownRequestError &&
-        error.code === 'P2002'
-      ) {
-        const replay = await this.prisma.purchase.findUnique({
-          where: {
-            tenantId_idempotencyKey: {
-              tenantId,
-              idempotencyKey: dto.idempotencyKey,
-            },
-          },
-        });
-        if (replay) {
-          return { purchase: replay, idempotentReplay: true };
-        }
-      }
-      throw error;
     }
+
+    return result;
   }
 
   async refundPurchase(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     purchaseId: string,
     dto: RefundPurchaseDto,
   ) {
+    const preCheck = await this.prisma.purchase.findFirst({
+      where: { id: purchaseId, tenantId },
+    });
+    if (!preCheck) {
+      throw new NotFoundException('Purchase not found in this tenant');
+    }
+
+    await this.staffAuth.assertBranchAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      preCheck.branchId,
+      { requireActive: false },
+    );
+
+    // Idempotent replay for identical refund idempotency key
+    if (
+      dto.idempotencyKey &&
+      preCheck.status === PurchaseStatus.REFUNDED &&
+      preCheck.refundIdempotencyKey === dto.idempotencyKey
+    ) {
+      return preCheck;
+    }
+
     const now = new Date();
 
-    const refunded = await this.prisma.$transaction(async (tx) => {
-      const purchase = await tx.purchase.findFirst({
-        where: { id: purchaseId, tenantId },
-      });
-      if (!purchase) {
-        throw new NotFoundException('Purchase not found in this tenant');
-      }
+    const { refunded, wasReplay } = await runWithTxRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        // Canonical lock order: memberships FIRST, then purchase
+        await tx.$queryRaw`
+          SELECT "id" FROM "memberships" WHERE "id" = ${preCheck.membershipId}::uuid FOR UPDATE
+        `;
 
-      if (purchase.status !== PurchaseStatus.COMPLETED) {
-        throw new ConflictException(
-          `Purchase cannot be refunded from status ${purchase.status}`,
-        );
-      }
+        const purchase = await tx.purchase.findFirst({
+          where: { id: purchaseId, tenantId },
+        });
+        if (!purchase) {
+          throw new NotFoundException('Purchase not found in this tenant');
+        }
 
-      // Atomic conditional update prevents concurrent duplicate refunds
-      const updated = await tx.purchase.updateMany({
-        where: {
-          id: purchase.id,
-          tenantId,
-          status: PurchaseStatus.COMPLETED,
-        },
-        data: {
-          status: PurchaseStatus.REFUNDED,
-          refundedAt: now,
-          refundedById: actorId,
-          refundReason: dto.reason?.trim() ?? null,
-          refundIdempotencyKey: dto.idempotencyKey ?? null,
-        },
-      });
+        if (
+          dto.idempotencyKey &&
+          purchase.status === PurchaseStatus.REFUNDED &&
+          purchase.refundIdempotencyKey === dto.idempotencyKey
+        ) {
+          return { refunded: purchase, wasReplay: true };
+        }
 
-      if (updated.count !== 1) {
-        throw new ConflictException('Purchase has already been refunded');
-      }
+        if (purchase.status !== PurchaseStatus.COMPLETED) {
+          throw new ConflictException(
+            `Purchase cannot be refunded from status ${purchase.status}`,
+          );
+        }
 
-      const snapshot = (purchase.calculationSnapshot ?? {}) as Record<
-        string,
-        unknown
-      >;
-
-      // Reverse POINTS_BASED earning (append-only REFUND ledger entry; allows negative recovery balance if already spent)
-      if (
-        purchase.loyaltyProgramType === LoyaltyProgramType.POINTS_BASED &&
-        purchase.pointsEarned > 0
-      ) {
-        const account = await tx.loyaltyAccount.findUnique({
+        const updated = await tx.purchase.updateMany({
           where: {
-            cafeId_customerId: {
-              cafeId: purchase.cafeId,
-              customerId: purchase.customerId,
-            },
+            id: purchase.id,
+            tenantId,
+            status: PurchaseStatus.COMPLETED,
+          },
+          data: {
+            status: PurchaseStatus.REFUNDED,
+            refundedAt: now,
+            refundedById: actor.id,
+            refundReason: dto.reason?.trim() ?? null,
+            refundIdempotencyKey: dto.idempotencyKey ?? null,
           },
         });
-        if (account) {
-          const nextAccount = await tx.loyaltyAccount.update({
-            where: { id: account.id },
-            data: {
-              pointsBalance: { decrement: purchase.pointsEarned },
-            },
-          });
 
-          await tx.loyaltyTransaction.create({
-            data: {
-              tenantId,
-              cafeId: purchase.cafeId,
-              customerId: purchase.customerId,
-              loyaltyAccountId: account.id,
-              purchaseId: purchase.id,
-              transactionType: LoyaltyTransactionType.REFUND,
-              points: -purchase.pointsEarned,
-              balanceAfter: nextAccount.pointsBalance,
-              description: `Points reversed due to purchase refund${dto.reason ? `: ${dto.reason}` : ''}`,
-              metadata: {
-                negativeBalanceRecoveryApplied: nextAccount.pointsBalance < 0,
-              },
-            },
-          });
+        if (updated.count !== 1) {
+          throw new ConflictException('Purchase has already been refunded');
         }
-      }
 
-      // Reverse VISITS_BASED earning
-      if (purchase.loyaltyProgramType === LoyaltyProgramType.VISITS_BASED) {
-        const visitsEarned = Number(snapshot.visitsEarned ?? 0);
-        if (visitsEarned > 0) {
-          const progress = await tx.customerLoyaltyProgress.findUnique({
+        const snapshot = (purchase.calculationSnapshot ?? {}) as Record<
+          string,
+          unknown
+        >;
+
+        // Reverse POINTS_BASED earning
+        if (
+          purchase.loyaltyProgramType === LoyaltyProgramType.POINTS_BASED &&
+          purchase.pointsEarned > 0
+        ) {
+          const account = await tx.loyaltyAccount.findUnique({
             where: {
               cafeId_customerId: {
                 cafeId: purchase.cafeId,
@@ -515,87 +597,151 @@ export class PurchasesService {
               },
             },
           });
-          if (progress) {
-            const nextVisits = Math.max(
-              0,
-              progress.qualifyingVisitsCount - visitsEarned,
-            );
-            const nextProgress = await tx.customerLoyaltyProgress.update({
-              where: { id: progress.id },
-              data: { qualifyingVisitsCount: nextVisits },
+          if (account) {
+            await this.expirationService.settleExpiredBuckets(tx, account, now);
+            await this.expirationService.zeroPurchaseBucket(tx, purchase.id);
+
+            const nextAccount = await tx.loyaltyAccount.update({
+              where: { id: account.id },
+              data: {
+                pointsBalance: { decrement: purchase.pointsEarned },
+              },
             });
 
-            await tx.loyaltyProgressEvent.create({
+            await tx.loyaltyTransaction.create({
               data: {
                 tenantId,
                 cafeId: purchase.cafeId,
                 customerId: purchase.customerId,
-                progressId: progress.id,
+                loyaltyAccountId: account.id,
                 purchaseId: purchase.id,
-                eventType: LoyaltyProgressEventType.VISIT_REVERSED,
-                visitsDelta: -visitsEarned,
-                spendingDelta: toPrismaDecimal(0n),
-                visitsAfter: nextProgress.qualifyingVisitsCount,
-                spendingAfter: nextProgress.qualifyingSpendingAmount,
-                description: 'Visit progress reversed due to purchase refund',
+                transactionType: LoyaltyTransactionType.REFUND,
+                points: -purchase.pointsEarned,
+                balanceAfter: nextAccount.pointsBalance,
+                description: `Points reversed due to purchase refund${dto.reason ? `: ${dto.reason}` : ''}`,
+                metadata: {
+                  negativeBalanceRecoveryApplied: nextAccount.pointsBalance < 0,
+                },
               },
             });
           }
         }
-      }
 
-      // Reverse SPENDING_BASED earning
-      if (purchase.loyaltyProgramType === LoyaltyProgramType.SPENDING_BASED) {
-        const spendingStr = snapshot.spendingEarned as string | undefined;
-        const spendingMinor = spendingStr ? toMinorUnits(spendingStr) : 0n;
-        if (spendingMinor > 0n) {
-          const progress = await tx.customerLoyaltyProgress.findUnique({
-            where: {
-              cafeId_customerId: {
-                cafeId: purchase.cafeId,
-                customerId: purchase.customerId,
-              },
-            },
-          });
-          if (progress) {
-            const currentMinor = toMinorUnits(progress.qualifyingSpendingAmount);
-            const nextMinor =
-              currentMinor > spendingMinor ? currentMinor - spendingMinor : 0n;
-            const nextProgress = await tx.customerLoyaltyProgress.update({
-              where: { id: progress.id },
-              data: { qualifyingSpendingAmount: toPrismaDecimal(nextMinor) },
-            });
-
-            await tx.loyaltyProgressEvent.create({
-              data: {
-                tenantId,
-                cafeId: purchase.cafeId,
-                customerId: purchase.customerId,
-                progressId: progress.id,
-                purchaseId: purchase.id,
-                eventType: LoyaltyProgressEventType.SPENDING_REVERSED,
-                visitsDelta: 0,
-                spendingDelta: toPrismaDecimal(-spendingMinor),
-                visitsAfter: nextProgress.qualifyingVisitsCount,
-                spendingAfter: nextProgress.qualifyingSpendingAmount,
-                description: `Spending progress reversed (${fromMinorUnits(spendingMinor)}) due to purchase refund`,
+        // Reverse VISITS_BASED earning
+        if (purchase.loyaltyProgramType === LoyaltyProgramType.VISITS_BASED) {
+          const visitsEarned = Number(snapshot.visitsEarned ?? 0);
+          if (visitsEarned > 0) {
+            const progress = await tx.customerLoyaltyProgress.findUnique({
+              where: {
+                cafeId_customerId: {
+                  cafeId: purchase.cafeId,
+                  customerId: purchase.customerId,
+                },
               },
             });
+            if (progress) {
+              const clampedAtZero =
+                progress.qualifyingVisitsCount < visitsEarned;
+              const unrecoveredDelta = clampedAtZero
+                ? visitsEarned - progress.qualifyingVisitsCount
+                : 0;
+              const nextVisits = Math.max(
+                0,
+                progress.qualifyingVisitsCount - visitsEarned,
+              );
+              const nextProgress = await tx.customerLoyaltyProgress.update({
+                where: { id: progress.id },
+                data: { qualifyingVisitsCount: nextVisits },
+              });
+
+              await tx.loyaltyProgressEvent.create({
+                data: {
+                  tenantId,
+                  cafeId: purchase.cafeId,
+                  customerId: purchase.customerId,
+                  progressId: progress.id,
+                  purchaseId: purchase.id,
+                  eventType: LoyaltyProgressEventType.VISIT_REVERSED,
+                  visitsDelta: -visitsEarned,
+                  spendingDelta: toPrismaDecimal(0n),
+                  visitsAfter: nextProgress.qualifyingVisitsCount,
+                  spendingAfter: nextProgress.qualifyingSpendingAmount,
+                  description: 'Visit progress reversed due to purchase refund',
+                  metadata: { clampedAtZero, unrecoveredDelta },
+                },
+              });
+            }
           }
         }
-      }
 
-      return tx.purchase.findUniqueOrThrow({ where: { id: purchase.id } });
-    });
+        // Reverse SPENDING_BASED earning
+        if (purchase.loyaltyProgramType === LoyaltyProgramType.SPENDING_BASED) {
+          const spendingStr = snapshot.spendingEarned as string | undefined;
+          const spendingMinor = spendingStr ? toMinorUnits(spendingStr) : 0n;
+          if (spendingMinor > 0n) {
+            const progress = await tx.customerLoyaltyProgress.findUnique({
+              where: {
+                cafeId_customerId: {
+                  cafeId: purchase.cafeId,
+                  customerId: purchase.customerId,
+                },
+              },
+            });
+            if (progress) {
+              const currentMinor = toMinorUnits(
+                progress.qualifyingSpendingAmount,
+              );
+              const clampedAtZero = currentMinor < spendingMinor;
+              const unrecoveredMinor = clampedAtZero
+                ? spendingMinor - currentMinor
+                : 0n;
+              const nextMinor = clampedAtZero ? 0n : currentMinor - spendingMinor;
 
-    await this.auditService.log({
-      tenantId,
-      actorId,
-      action: 'PURCHASE_REFUNDED',
-      entityType: 'Purchase',
-      entityId: refunded.id,
-      metadata: { reason: dto.reason ?? null },
-    });
+              const nextProgress = await tx.customerLoyaltyProgress.update({
+                where: { id: progress.id },
+                data: { qualifyingSpendingAmount: toPrismaDecimal(nextMinor) },
+              });
+
+              await tx.loyaltyProgressEvent.create({
+                data: {
+                  tenantId,
+                  cafeId: purchase.cafeId,
+                  customerId: purchase.customerId,
+                  progressId: progress.id,
+                  purchaseId: purchase.id,
+                  eventType: LoyaltyProgressEventType.SPENDING_REVERSED,
+                  visitsDelta: 0,
+                  spendingDelta: toPrismaDecimal(-spendingMinor),
+                  visitsAfter: nextProgress.qualifyingVisitsCount,
+                  spendingAfter: nextProgress.qualifyingSpendingAmount,
+                  description: `Spending progress reversed (${fromMinorUnits(spendingMinor)}) due to purchase refund`,
+                  metadata: {
+                    clampedAtZero,
+                    unrecoveredDelta: fromMinorUnits(unrecoveredMinor),
+                  },
+                },
+              });
+            }
+          }
+        }
+
+        const saved = await tx.purchase.findUniqueOrThrow({
+          where: { id: purchase.id },
+        });
+        return { refunded: saved, wasReplay: false };
+      }),
+    );
+
+    if (!wasReplay) {
+      await this.auditService.log({
+        tenantId,
+        actorId: actor.id,
+        action: 'PURCHASE_REFUNDED',
+        entityType: 'Purchase',
+        entityId: refunded.id,
+        metadata: { reason: dto.reason ?? null },
+      });
+    }
 
     return refunded;
   }
@@ -626,21 +772,30 @@ export class PurchasesService {
 
   async listCafePurchases(
     tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     query: ListPurchasesQueryDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found in this tenant');
-    }
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
+
+    const effectiveBranchId =
+      staffRole === TenantRole.CASHIER ||
+      (staffRole === TenantRole.MANAGER && staffBranchId)
+        ? staffBranchId!
+        : query.branchId;
 
     const where: Prisma.PurchaseWhereInput = {
       tenantId,
       cafeId,
-      ...(query.branchId ? { branchId: query.branchId } : {}),
+      ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}),
       ...(query.status ? { status: query.status } : {}),
     };
 
@@ -695,7 +850,25 @@ export class PurchasesService {
         },
       });
       if (staff && staff.status === TenantMemberStatus.ACTIVE) {
-        return purchase;
+        if (staff.role === TenantRole.OWNER) {
+          return purchase;
+        }
+        if (staff.role === TenantRole.CASHIER) {
+          if (staff.branchId && staff.branchId === purchase.branchId) {
+            return purchase;
+          }
+          throw new ForbiddenException(
+            'Cashier is not authorized to view purchases from another branch',
+          );
+        }
+        if (staff.role === TenantRole.MANAGER) {
+          if (!staff.branchId || staff.branchId === purchase.branchId) {
+            return purchase;
+          }
+          throw new ForbiddenException(
+            'Branch manager is not authorized to view purchases from another branch',
+          );
+        }
       }
     }
 

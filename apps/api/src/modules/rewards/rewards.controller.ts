@@ -52,8 +52,15 @@ export class RewardsController {
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Body() dto: CreateRewardDto,
+    @Req() req: any,
   ) {
-    return this.rewardsService.createReward(tenantId, user.id, dto);
+    return this.rewardsService.createReward(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      dto,
+    );
   }
 
   @Get('cafe/:cafeId')
@@ -63,10 +70,19 @@ export class RewardsController {
   @ApiOperation({ summary: 'List rewards for a cafe (tenant-isolated)' })
   listCafeRewards(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: PaginationQueryDto,
+    @Req() req: any,
   ) {
-    return this.rewardsService.listCafeRewards(tenantId, cafeId, query);
+    return this.rewardsService.listCafeRewards(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 
   @Patch(':rewardId')
@@ -79,14 +95,22 @@ export class RewardsController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('rewardId', ParseUUIDPipe) rewardId: string,
     @Body() dto: UpdateRewardDto,
+    @Req() req: any,
   ) {
-    return this.rewardsService.updateReward(tenantId, user.id, rewardId, dto);
+    return this.rewardsService.updateReward(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      rewardId,
+      dto,
+    );
   }
 
   @Get('available/cafe/:cafeId')
   @ApiOperation({
     summary:
-      'List active rewards and eligibility for the authenticated customer at one cafe',
+      'List active rewards and eligibility (excluding expired points) for the authenticated customer at one cafe',
   })
   listAvailableForCustomer(
     @CurrentUser() user: AuthenticatedUser,
@@ -122,7 +146,7 @@ export class RewardsController {
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
   @ApiOperation({
     summary:
-      'Atomically redeem a cafe reward (idempotent & concurrency-safe)',
+      'Atomically redeem a cafe reward (FIFO expiration, cafe-scoped idempotency & concurrency-safe)',
   })
   redeemReward(
     @TenantId() tenantId: string,
@@ -155,9 +179,18 @@ export class RewardsController {
   @ApiOperation({ summary: 'List cafe redemption history (tenant-isolated)' })
   listCafeRedemptions(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: PaginationQueryDto,
+    @Req() req: any,
   ) {
-    return this.rewardsService.listCafeRedemptions(tenantId, cafeId, query);
+    return this.rewardsService.listCafeRedemptions(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 }

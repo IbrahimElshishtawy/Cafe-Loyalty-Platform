@@ -13,9 +13,11 @@ describe('money.util (decimal-safe arithmetic)', () => {
     expect(fromMinorUnits(toMinorUnits('-45.5'))).toBe('-45.50');
   });
 
-  it('rejects invalid monetary strings', () => {
+  it('rejects invalid monetary strings and >2 decimal places', () => {
     expect(() => toMinorUnits('abc')).toThrow();
     expect(() => toMinorUnits('12.34.56')).toThrow();
+    expect(() => toMinorUnits('10.999')).toThrow();
+    expect(() => toMinorUnits('0.001')).toThrow();
   });
 
   it('calculates points with FLOOR, ROUND, and CEIL policies accurately', () => {

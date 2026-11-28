@@ -1,0 +1,162 @@
+import {
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  BranchStatus,
+  CafeStatus,
+  PlatformRole,
+  TenantRole,
+} from '@prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AuthenticatedUser } from '../decorators/current-user.decorator';
+
+@Injectable()
+export class StaffAuthorizationService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  async assertBranchAccess(
+    actor: AuthenticatedUser,
+    tenantId: string,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+    targetBranchId: string,
+    options?: { requireActive?: boolean },
+  ) {
+    const requireActive = options?.requireActive ?? true;
+
+    const branch = await this.prisma.branch.findFirst({
+      where: { id: targetBranchId, tenantId, deletedAt: null },
+      include: { cafe: true },
+    });
+
+    if (!branch) {
+      throw new NotFoundException('Branch not found in this tenant');
+    }
+
+    if (
+      requireActive &&
+      (branch.status !== BranchStatus.ACTIVE ||
+        branch.cafe.deletedAt ||
+        branch.cafe.status !== CafeStatus.ACTIVE)
+    ) {
+      throw new ForbiddenException('Branch or cafe is currently inactive');
+    }
+
+    if (
+      actor.platformRole === PlatformRole.SUPER_ADMIN ||
+      staffRole === 'SUPER_ADMIN' ||
+      staffRole === TenantRole.OWNER
+    ) {
+      return branch;
+    }
+
+    if (staffRole === TenantRole.CASHIER) {
+      if (!staffBranchId || staffBranchId !== branch.id) {
+        throw new ForbiddenException(
+          'Cashier is not authorized to operate at this branch',
+        );
+      }
+      return branch;
+    }
+
+    if (staffRole === TenantRole.MANAGER) {
+      if (staffBranchId && staffBranchId !== branch.id) {
+        throw new ForbiddenException(
+          'Branch manager is not authorized to operate at this branch',
+        );
+      }
+      return branch;
+    }
+
+    throw new ForbiddenException('Insufficient permissions for this branch');
+  }
+
+  async assertCafeAccess(
+    actor: AuthenticatedUser,
+    tenantId: string,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+    targetCafeId: string,
+  ) {
+    const cafe = await this.prisma.cafe.findFirst({
+      where: { id: targetCafeId, tenantId, deletedAt: null },
+      select: { id: true, name: true, status: true },
+    });
+
+    if (!cafe) {
+      throw new NotFoundException('Cafe not found in this tenant');
+    }
+
+    if (
+      actor.platformRole === PlatformRole.SUPER_ADMIN ||
+      staffRole === 'SUPER_ADMIN' ||
+      staffRole === TenantRole.OWNER
+    ) {
+      return cafe;
+    }
+
+    if (staffRole === TenantRole.CASHIER) {
+      if (!staffBranchId) {
+        throw new ForbiddenException(
+          'Cashier must be assigned to a branch to access cafe resources',
+        );
+      }
+      const assignedBranch = await this.prisma.branch.findFirst({
+        where: { id: staffBranchId, tenantId, deletedAt: null },
+        select: { cafeId: true },
+      });
+      if (!assignedBranch || assignedBranch.cafeId !== cafe.id) {
+        throw new ForbiddenException(
+          'Cashier is not authorized to access this cafe',
+        );
+      }
+      return cafe;
+    }
+
+    if (staffRole === TenantRole.MANAGER) {
+      if (staffBranchId) {
+        const assignedBranch = await this.prisma.branch.findFirst({
+          where: { id: staffBranchId, tenantId, deletedAt: null },
+          select: { cafeId: true },
+        });
+        if (!assignedBranch || assignedBranch.cafeId !== cafe.id) {
+          throw new ForbiddenException(
+            'Branch manager is not authorized to access this cafe',
+          );
+        }
+      }
+      return cafe;
+    }
+
+    throw new ForbiddenException('Insufficient permissions for this cafe');
+  }
+}
+
+export async function runWithTxRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 2,
+): Promise<T> {
+  let attempt = 0;
+  while (true) {
+    try {
+      return await fn();
+    } catch (error: any) {
+      const code = error?.code ?? error?.meta?.code;
+      const isRetryable = code === '40P01' || code === '40001' || code === 'P2034';
+      if (!isRetryable || attempt >= maxRetries) {
+        if (isRetryable) {
+          throw new ConflictException(
+            'Concurrent database modification detected; please retry',
+          );
+        }
+        throw error;
+      }
+      attempt++;
+      const jitterMs = 25 + Math.floor(Math.random() * 50);
+      await new Promise((resolve) => setTimeout(resolve, jitterMs));
+    }
+  }
+}

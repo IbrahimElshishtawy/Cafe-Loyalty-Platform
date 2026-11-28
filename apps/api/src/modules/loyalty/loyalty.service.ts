@@ -8,11 +8,14 @@ import {
 import {
   LoyaltyProgramStatus,
   Prisma,
+  TenantRole,
 } from '@prisma/client';
+import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import {
@@ -20,27 +23,32 @@ import {
   UpdateLoyaltyProgramDto,
   UpdateLoyaltyProgramStatusDto,
 } from './dto/loyalty.dto';
+import { LoyaltyExpirationService } from './loyalty-expiration.service';
 import { validateProgramConfiguration } from './loyalty-program.config';
 
 @Injectable()
 export class LoyaltyService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly staffAuth: StaffAuthorizationService,
+    private readonly expirationService: LoyaltyExpirationService,
     private readonly auditService: AuditService,
   ) {}
 
   async createProgram(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     dto: CreateLoyaltyProgramDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: dto.cafeId, tenantId, deletedAt: null },
-      select: { id: true, name: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found in this tenant');
-    }
+    const cafe = await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      dto.cafeId,
+    );
 
     const validatedConfig = validateProgramConfiguration(
       dto.type,
@@ -70,7 +78,7 @@ export class LoyaltyService {
             version: 1,
             type: dto.type,
             configuration: validatedConfig as unknown as Prisma.InputJsonValue,
-            changedById: actorId,
+            changedById: actor.id,
           },
         });
 
@@ -79,7 +87,7 @@ export class LoyaltyService {
 
       await this.auditService.log({
         tenantId,
-        actorId,
+        actorId: actor.id,
         action: 'LOYALTY_PROGRAM_CREATED',
         entityType: 'LoyaltyProgram',
         entityId: program.id,
@@ -100,14 +108,20 @@ export class LoyaltyService {
     }
   }
 
-  async getCafePrograms(tenantId: string, cafeId: string) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true, name: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found in this tenant');
-    }
+  async getCafePrograms(
+    tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+    cafeId: string,
+  ) {
+    const cafe = await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
 
     const programs = await this.prisma.loyaltyProgram.findMany({
       where: { tenantId, cafeId },
@@ -133,79 +147,134 @@ export class LoyaltyService {
 
   async updateProgram(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     programId: string,
     dto: UpdateLoyaltyProgramDto,
   ) {
-    const existing = await this.prisma.loyaltyProgram.findFirst({
+    const existingPreCheck = await this.prisma.loyaltyProgram.findFirst({
       where: { id: programId, tenantId },
     });
-    if (!existing) {
+    if (!existingPreCheck) {
       throw new NotFoundException('Loyalty program not found');
     }
 
-    const nextType = dto.type ?? existing.type;
-    const isTypeChange = nextType !== existing.type;
-
-    if (isTypeChange && !dto.confirmTypeChange) {
-      throw new BadRequestException(
-        'Changing loyalty program type requires confirmTypeChange=true. Historical balances and progress will be preserved untouched and will not be converted.',
-      );
-    }
-
-    const rawConfig = dto.configuration ?? existing.configuration;
-    const validatedConfig = validateProgramConfiguration(nextType, rawConfig);
-    const nextVersion = existing.version + 1;
-
-    const updated = await this.prisma.$transaction(async (tx) => {
-      const saved = await tx.loyaltyProgram.update({
-        where: { id: existing.id },
-        data: {
-          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          type: nextType,
-          version: nextVersion,
-          configuration: validatedConfig as unknown as Prisma.InputJsonValue,
-        },
-      });
-
-      await tx.loyaltyProgramVersion.create({
-        data: {
-          programId: saved.id,
-          tenantId,
-          cafeId: existing.cafeId,
-          version: nextVersion,
-          type: nextType,
-          configuration: validatedConfig as unknown as Prisma.InputJsonValue,
-          changedById: actorId,
-        },
-      });
-
-      return saved;
-    });
-
-    await this.auditService.log({
+    await this.staffAuth.assertCafeAccess(
+      actor,
       tenantId,
-      actorId,
-      action: isTypeChange
-        ? 'LOYALTY_PROGRAM_TYPE_CHANGED'
-        : 'LOYALTY_PROGRAM_UPDATED',
-      entityType: 'LoyaltyProgram',
-      entityId: updated.id,
-      metadata: {
-        cafeId: existing.cafeId,
-        previousType: existing.type,
-        newType: updated.type,
-        previousVersion: existing.version,
-        newVersion: updated.version,
-      },
-    });
+      staffRole,
+      staffBranchId,
+      existingPreCheck.cafeId,
+    );
 
-    return updated;
+    try {
+      const { updated, previousType, previousVersion, isTypeChange } =
+        await this.prisma.$transaction(async (tx) => {
+          const existing = await tx.loyaltyProgram.findFirst({
+            where: { id: programId, tenantId },
+          });
+          if (!existing) {
+            throw new NotFoundException('Loyalty program not found');
+          }
+
+          const nextType = dto.type ?? existing.type;
+          const typeChanged = nextType !== existing.type;
+
+          if (typeChanged && !dto.confirmTypeChange) {
+            throw new BadRequestException(
+              'Changing loyalty program type requires confirmTypeChange=true. Historical balances and progress will be preserved untouched and will not be converted.',
+            );
+          }
+
+          const rawConfig = dto.configuration ?? existing.configuration;
+          const validatedConfig = validateProgramConfiguration(
+            nextType,
+            rawConfig,
+          );
+          const nextVersion = existing.version + 1;
+
+          // Optimistic concurrency lock on version
+          const countRes = await tx.loyaltyProgram.updateMany({
+            where: {
+              id: existing.id,
+              tenantId,
+              version: existing.version,
+            },
+            data: {
+              ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+              type: nextType,
+              version: nextVersion,
+              configuration: validatedConfig as unknown as Prisma.InputJsonValue,
+            },
+          });
+
+          if (countRes.count !== 1) {
+            throw new ConflictException(
+              'Loyalty program was modified concurrently; please retry',
+            );
+          }
+
+          await tx.loyaltyProgramVersion.create({
+            data: {
+              programId: existing.id,
+              tenantId,
+              cafeId: existing.cafeId,
+              version: nextVersion,
+              type: nextType,
+              configuration: validatedConfig as unknown as Prisma.InputJsonValue,
+              changedById: actor.id,
+            },
+          });
+
+          const saved = await tx.loyaltyProgram.findUniqueOrThrow({
+            where: { id: existing.id },
+          });
+
+          return {
+            updated: saved,
+            previousType: existing.type,
+            previousVersion: existing.version,
+            isTypeChange: typeChanged,
+          };
+        });
+
+      await this.auditService.log({
+        tenantId,
+        actorId: actor.id,
+        action: isTypeChange
+          ? 'LOYALTY_PROGRAM_TYPE_CHANGED'
+          : 'LOYALTY_PROGRAM_UPDATED',
+        entityType: 'LoyaltyProgram',
+        entityId: updated.id,
+        metadata: {
+          cafeId: updated.cafeId,
+          previousType,
+          newType: updated.type,
+          previousVersion,
+          newVersion: updated.version,
+        },
+      });
+
+      return updated;
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        error.code === 'P2002'
+      ) {
+        throw new ConflictException(
+          'Loyalty program was modified concurrently; please retry',
+        );
+      }
+      throw error;
+    }
   }
 
   async updateProgramStatus(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     programId: string,
     dto: UpdateLoyaltyProgramStatusDto,
   ) {
@@ -216,6 +285,14 @@ export class LoyaltyService {
       throw new NotFoundException('Loyalty program not found');
     }
 
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      existing.cafeId,
+    );
+
     try {
       const updated = await this.prisma.loyaltyProgram.update({
         where: { id: existing.id },
@@ -224,7 +301,7 @@ export class LoyaltyService {
 
       await this.auditService.log({
         tenantId,
-        actorId,
+        actorId: actor.id,
         action: 'LOYALTY_PROGRAM_STATUS_UPDATED',
         entityType: 'LoyaltyProgram',
         entityId: updated.id,
@@ -266,20 +343,28 @@ export class LoyaltyService {
       );
     }
 
-    const activeProgram = await this.prisma.loyaltyProgram.findFirst({
-      where: {
-        cafeId,
-        tenantId: membership.tenantId,
-        status: LoyaltyProgramStatus.ACTIVE,
-      },
-      select: {
-        id: true,
-        name: true,
-        type: true,
-        version: true,
-        configuration: true,
-      },
-    });
+    const [activeProgram, effectivePointsBalance] = await Promise.all([
+      this.prisma.loyaltyProgram.findFirst({
+        where: {
+          cafeId,
+          tenantId: membership.tenantId,
+          status: LoyaltyProgramStatus.ACTIVE,
+        },
+        select: {
+          id: true,
+          name: true,
+          type: true,
+          version: true,
+          configuration: true,
+        },
+      }),
+      membership.loyaltyAccount
+        ? this.expirationService.getEffectiveAvailablePoints(
+            membership.loyaltyAccount.id,
+            membership.loyaltyAccount.pointsBalance,
+          )
+        : Promise.resolve(0),
+    ]);
 
     return {
       cafe: membership.cafe,
@@ -291,7 +376,7 @@ export class LoyaltyService {
       activeProgram,
       pointsWallet: membership.loyaltyAccount
         ? {
-            currentBalance: membership.loyaltyAccount.pointsBalance,
+            currentBalance: effectivePointsBalance,
             lifetimeEarned: membership.loyaltyAccount.lifetimePoints,
             lifetimeRedeemed: membership.loyaltyAccount.lifetimeRedeemed,
           }
@@ -322,16 +407,19 @@ export class LoyaltyService {
 
   async getCustomerLoyaltyStatusForStaff(
     tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     customerId: string,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found in this tenant');
-    }
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
 
     const membership = await this.prisma.membership.findUnique({
       where: {
