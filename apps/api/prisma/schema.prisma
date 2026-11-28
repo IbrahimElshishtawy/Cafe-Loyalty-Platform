@@ -100,6 +100,35 @@ enum LoyaltyTransactionType {
   EXPIRE
 }
 
+enum LoyaltyProgramType {
+  POINTS_BASED
+  VISITS_BASED
+  SPENDING_BASED
+}
+
+enum LoyaltyProgramStatus {
+  ACTIVE
+  INACTIVE
+  ARCHIVED
+}
+
+enum LoyaltyProgressEventType {
+  VISIT_EARNED
+  VISIT_REVERSED
+  VISIT_REDEEMED
+  SPENDING_EARNED
+  SPENDING_REVERSED
+  SPENDING_REDEEMED
+  ADJUSTMENT
+}
+
+enum RewardType {
+  FREE_ITEM
+  FIXED_DISCOUNT
+  PERCENTAGE_DISCOUNT
+  VOUCHER
+}
+
 enum RewardStatus {
   ACTIVE
   INACTIVE
@@ -181,11 +210,17 @@ model User {
   tenantMemberships  TenantMember[]
   memberships        Membership[]
   qrTokens           QrToken[]
-  customerVisits     CustomerVisit[]    @relation("CustomerVisits")
-  confirmedVisits    CustomerVisit[]    @relation("CashierConfirmedVisits")
-  visitEvents        VisitEvent[]
-  cashierPurchases   Purchase[]         @relation("CashierPurchases")
-  cashierRedemptions RewardRedemption[] @relation("CashierRedemptions")
+  customerVisits          CustomerVisit[]           @relation("CustomerVisits")
+  confirmedVisits         CustomerVisit[]           @relation("CashierConfirmedVisits")
+  visitEvents             VisitEvent[]
+  customerPurchases       Purchase[]                @relation("CustomerPurchases")
+  cashierPurchases        Purchase[]                @relation("CashierPurchases")
+  loyaltyAccounts         LoyaltyAccount[]
+  loyaltyTransactions     LoyaltyTransaction[]
+  loyaltyProgresses       CustomerLoyaltyProgress[]
+  loyaltyProgressEvents   LoyaltyProgressEvent[]
+  customerRedemptions     RewardRedemption[]        @relation("CustomerRedemptions")
+  cashierRedemptions      RewardRedemption[]        @relation("CashierRedemptions")
   notificationLogs   NotificationLog[]
   consents           UserConsent[]
   auditLogs          AuditLog[]
@@ -266,11 +301,14 @@ model Tenant {
   qrTokens            QrToken[]
   customerVisits      CustomerVisit[]
   visitEvents         VisitEvent[]
-  purchases           Purchase[]
-  loyaltyAccounts     LoyaltyAccount[]
-  loyaltyTransactions LoyaltyTransaction[]
-  rewards             Reward[]
-  rewardRedemptions   RewardRedemption[]
+  purchases               Purchase[]
+  loyaltyPrograms         LoyaltyProgram[]
+  loyaltyAccounts         LoyaltyAccount[]
+  loyaltyTransactions     LoyaltyTransaction[]
+  loyaltyProgresses       CustomerLoyaltyProgress[]
+  loyaltyProgressEvents   LoyaltyProgressEvent[]
+  rewards                 Reward[]
+  rewardRedemptions       RewardRedemption[]
   campaigns           Campaign[]
   geofenceEvents      GeofenceEvent[]
   notificationLogs    NotificationLog[]
@@ -316,14 +354,20 @@ model Cafe {
   updatedAt   DateTime   @updatedAt @map("updated_at")
   deletedAt   DateTime?  @map("deleted_at")
 
-  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  branches    Branch[]
-  loyaltyRule    LoyaltyRule?
-  memberships    Membership[]
-  customerVisits CustomerVisit[]
-  purchases      Purchase[]
-  rewards     Reward[]
-  campaigns   Campaign[]
+  tenant                Tenant                    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  branches              Branch[]
+  loyaltyRule           LoyaltyRule?
+  loyaltyPrograms       LoyaltyProgram[]
+  memberships           Membership[]
+  customerVisits        CustomerVisit[]
+  purchases             Purchase[]
+  loyaltyAccounts       LoyaltyAccount[]
+  loyaltyTransactions   LoyaltyTransaction[]
+  loyaltyProgresses     CustomerLoyaltyProgress[]
+  loyaltyProgressEvents LoyaltyProgressEvent[]
+  rewards               Reward[]
+  rewardRedemptions     RewardRedemption[]
+  campaigns             Campaign[]
 
   @@index([tenantId, status])
   @@map("cafes")
@@ -396,6 +440,7 @@ model Membership {
   branch            Branch?            @relation(fields: [branchId], references: [id], onDelete: SetNull)
   customer          User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
   loyaltyAccount    LoyaltyAccount?
+  loyaltyProgress   CustomerLoyaltyProgress?
   qrTokens          QrToken[]
   customerVisits    CustomerVisit[]
   purchases         Purchase[]
@@ -493,58 +538,124 @@ model VisitEvent {
 }
 
 // ============================================================================
-// Purchases, Loyalty Ledger & Rewards
+// Purchases, Independent Loyalty Programs, Ledger & Rewards (Phase 3)
 // ============================================================================
 
-model Purchase {
-  id             String         @id @default(uuid()) @db.Uuid
-  tenantId       String         @map("tenant_id") @db.Uuid
-  cafeId         String         @map("cafe_id") @db.Uuid
-  branchId       String         @map("branch_id") @db.Uuid
-  membershipId   String         @map("membership_id") @db.Uuid
-  cashierId      String         @map("cashier_id") @db.Uuid
-  amount         Decimal        @db.Decimal(12, 2)
-  currency       String         @default("EGP")
-  pointsEarned   Int            @map("points_earned")
-  status         PurchaseStatus @default(COMPLETED)
-  idempotencyKey String         @map("idempotency_key")
-  createdAt      DateTime       @default(now()) @map("created_at")
-  updatedAt      DateTime       @updatedAt @map("updated_at")
+model LoyaltyProgram {
+  id            String               @id @default(uuid()) @db.Uuid
+  tenantId      String               @map("tenant_id") @db.Uuid
+  cafeId        String               @map("cafe_id") @db.Uuid
+  name          String               @default("Default Loyalty Program")
+  type          LoyaltyProgramType
+  status        LoyaltyProgramStatus @default(ACTIVE)
+  version       Int                  @default(1)
+  configuration Json
+  createdAt     DateTime             @default(now()) @map("created_at")
+  updatedAt     DateTime             @updatedAt @map("updated_at")
 
-  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cafe                Cafe                 @relation(fields: [cafeId], references: [id], onDelete: Cascade)
-  branch              Branch               @relation(fields: [branchId], references: [id], onDelete: Cascade)
-  membership          Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
-  cashier             User                 @relation("CashierPurchases", fields: [cashierId], references: [id])
-  loyaltyTransactions LoyaltyTransaction[]
+  tenant    Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe      Cafe                    @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  versions  LoyaltyProgramVersion[]
+  rewards   Reward[]
+  purchases Purchase[]
+
+  @@index([tenantId, cafeId, status])
+  @@map("loyalty_programs")
+}
+
+model LoyaltyProgramVersion {
+  id            String             @id @default(uuid()) @db.Uuid
+  programId     String             @map("program_id") @db.Uuid
+  tenantId      String             @map("tenant_id") @db.Uuid
+  cafeId        String             @map("cafe_id") @db.Uuid
+  version       Int
+  type          LoyaltyProgramType
+  configuration Json
+  changedById   String?            @map("changed_by_id") @db.Uuid
+  createdAt     DateTime           @default(now()) @map("created_at")
+
+  program LoyaltyProgram @relation(fields: [programId], references: [id], onDelete: Cascade)
+
+  @@unique([programId, version])
+  @@index([tenantId, cafeId, createdAt])
+  @@map("loyalty_program_versions")
+}
+
+model Purchase {
+  id                    String              @id @default(uuid()) @db.Uuid
+  tenantId              String              @map("tenant_id") @db.Uuid
+  cafeId                String              @map("cafe_id") @db.Uuid
+  branchId              String              @map("branch_id") @db.Uuid
+  membershipId          String              @map("membership_id") @db.Uuid
+  customerId            String              @map("customer_id") @db.Uuid
+  cashierId             String              @map("cashier_id") @db.Uuid
+  grossAmount           Decimal             @map("gross_amount") @db.Decimal(12, 2)
+  discountAmount        Decimal             @default(0) @map("discount_amount") @db.Decimal(12, 2)
+  netEligibleAmount     Decimal             @map("net_eligible_amount") @db.Decimal(12, 2)
+  amount                Decimal             @db.Decimal(12, 2)
+  currency              String              @default("EGP")
+  pointsEarned          Int                 @default(0) @map("points_earned")
+  loyaltyProgramId      String?             @map("loyalty_program_id") @db.Uuid
+  loyaltyProgramType    LoyaltyProgramType? @map("loyalty_program_type")
+  loyaltyProgramVersion Int?                @map("loyalty_program_version")
+  calculationSnapshot   Json?               @map("calculation_snapshot")
+  status                PurchaseStatus      @default(COMPLETED)
+  idempotencyKey        String              @map("idempotency_key")
+  completedAt           DateTime?           @map("completed_at")
+  refundedAt            DateTime?           @map("refunded_at")
+  refundedById          String?             @map("refunded_by_id") @db.Uuid
+  refundReason          String?             @map("refund_reason")
+  refundIdempotencyKey  String?             @map("refund_idempotency_key")
+  createdAt             DateTime            @default(now()) @map("created_at")
+  updatedAt             DateTime            @updatedAt @map("updated_at")
+
+  tenant                Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe                  Cafe                   @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  branch                Branch                 @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  membership            Membership             @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  customer              User                   @relation("CustomerPurchases", fields: [customerId], references: [id], onDelete: Cascade)
+  cashier               User                   @relation("CashierPurchases", fields: [cashierId], references: [id])
+  loyaltyProgram        LoyaltyProgram?        @relation(fields: [loyaltyProgramId], references: [id], onDelete: SetNull)
+  loyaltyTransactions   LoyaltyTransaction[]
+  loyaltyProgressEvents LoyaltyProgressEvent[]
+  rewardRedemptions     RewardRedemption[]
 
   @@unique([tenantId, idempotencyKey])
-  @@index([tenantId, createdAt])
+  @@index([tenantId, cafeId, createdAt])
   @@index([tenantId, branchId])
+  @@index([customerId, cafeId, createdAt])
   @@index([membershipId])
   @@map("purchases")
 }
 
 model LoyaltyAccount {
-  id             String   @id @default(uuid()) @db.Uuid
-  tenantId       String   @map("tenant_id") @db.Uuid
-  membershipId   String   @unique @map("membership_id") @db.Uuid
-  pointsBalance  Int      @default(0) @map("points_balance")
-  lifetimePoints Int      @default(0) @map("lifetime_points")
-  createdAt      DateTime @default(now()) @map("created_at")
-  updatedAt      DateTime @updatedAt @map("updated_at")
+  id               String   @id @default(uuid()) @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  cafeId           String   @map("cafe_id") @db.Uuid
+  customerId       String   @map("customer_id") @db.Uuid
+  membershipId     String   @unique @map("membership_id") @db.Uuid
+  pointsBalance    Int      @default(0) @map("points_balance")
+  lifetimePoints   Int      @default(0) @map("lifetime_points")
+  lifetimeRedeemed Int      @default(0) @map("lifetime_redeemed")
+  createdAt        DateTime @default(now()) @map("created_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
 
   tenant       Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe         Cafe                 @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer     User                 @relation(fields: [customerId], references: [id], onDelete: Cascade)
   membership   Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
   transactions LoyaltyTransaction[]
 
-  @@index([tenantId])
+  @@unique([cafeId, customerId])
+  @@index([tenantId, cafeId])
   @@map("loyalty_accounts")
 }
 
 model LoyaltyTransaction {
   id                 String                 @id @default(uuid()) @db.Uuid
   tenantId           String                 @map("tenant_id") @db.Uuid
+  cafeId             String                 @map("cafe_id") @db.Uuid
+  customerId         String                 @map("customer_id") @db.Uuid
   loyaltyAccountId   String                 @map("loyalty_account_id") @db.Uuid
   purchaseId         String?                @map("purchase_id") @db.Uuid
   rewardRedemptionId String?                @map("reward_redemption_id") @db.Uuid
@@ -552,60 +663,137 @@ model LoyaltyTransaction {
   points             Int
   balanceAfter       Int                    @map("balance_after")
   description        String?
+  metadata           Json?
+  expiresAt          DateTime?              @map("expires_at")
   createdAt          DateTime               @default(now()) @map("created_at")
 
   tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe             Cafe              @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer         User              @relation(fields: [customerId], references: [id], onDelete: Cascade)
   loyaltyAccount   LoyaltyAccount    @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
   purchase         Purchase?         @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
   rewardRedemption RewardRedemption? @relation(fields: [rewardRedemptionId], references: [id], onDelete: SetNull)
 
-  @@index([tenantId, createdAt])
+  @@index([tenantId, cafeId, createdAt])
   @@index([loyaltyAccountId, createdAt])
+  @@index([customerId, cafeId, createdAt])
   @@map("loyalty_transactions")
 }
 
-model Reward {
-  id             String       @id @default(uuid()) @db.Uuid
-  tenantId       String       @map("tenant_id") @db.Uuid
-  cafeId         String       @map("cafe_id") @db.Uuid
-  name           String
-  description    String?
-  pointsRequired Int          @map("points_required")
-  status         RewardStatus @default(ACTIVE)
-  validFrom      DateTime?    @map("valid_from")
-  validUntil     DateTime?    @map("valid_until")
-  createdAt      DateTime     @default(now()) @map("created_at")
-  updatedAt      DateTime     @updatedAt @map("updated_at")
-  deletedAt      DateTime?    @map("deleted_at")
+model CustomerLoyaltyProgress {
+  id                         String   @id @default(uuid()) @db.Uuid
+  tenantId                   String   @map("tenant_id") @db.Uuid
+  cafeId                     String   @map("cafe_id") @db.Uuid
+  customerId                 String   @map("customer_id") @db.Uuid
+  membershipId               String   @unique @map("membership_id") @db.Uuid
+  qualifyingVisitsCount      Int      @default(0) @map("qualifying_visits_count")
+  lifetimeQualifyingVisits   Int      @default(0) @map("lifetime_qualifying_visits")
+  qualifyingSpendingAmount   Decimal  @default(0) @map("qualifying_spending_amount") @db.Decimal(14, 2)
+  lifetimeQualifyingSpending Decimal  @default(0) @map("lifetime_qualifying_spending") @db.Decimal(14, 2)
+  createdAt                  DateTime @default(now()) @map("created_at")
+  updatedAt                  DateTime @updatedAt @map("updated_at")
 
-  tenant      Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cafe        Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
-  redemptions RewardRedemption[]
+  tenant     Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe       Cafe                   @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer   User                   @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  membership Membership             @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  events     LoyaltyProgressEvent[]
+
+  @@unique([cafeId, customerId])
+  @@index([tenantId, cafeId])
+  @@map("customer_loyalty_progress")
+}
+
+model LoyaltyProgressEvent {
+  id                 String                   @id @default(uuid()) @db.Uuid
+  tenantId           String                   @map("tenant_id") @db.Uuid
+  cafeId             String                   @map("cafe_id") @db.Uuid
+  customerId         String                   @map("customer_id") @db.Uuid
+  progressId         String                   @map("progress_id") @db.Uuid
+  purchaseId         String?                  @map("purchase_id") @db.Uuid
+  rewardRedemptionId String?                  @map("reward_redemption_id") @db.Uuid
+  eventType          LoyaltyProgressEventType @map("event_type")
+  visitsDelta        Int                      @default(0) @map("visits_delta")
+  spendingDelta      Decimal                  @default(0) @map("spending_delta") @db.Decimal(14, 2)
+  visitsAfter        Int                      @map("visits_after")
+  spendingAfter      Decimal                  @map("spending_after") @db.Decimal(14, 2)
+  description        String?
+  metadata           Json?
+  createdAt          DateTime                 @default(now()) @map("created_at")
+
+  tenant           Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe             Cafe                    @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer         User                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  progress         CustomerLoyaltyProgress @relation(fields: [progressId], references: [id], onDelete: Cascade)
+  purchase         Purchase?               @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  rewardRedemption RewardRedemption?       @relation(fields: [rewardRedemptionId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, cafeId, createdAt])
+  @@index([progressId, createdAt])
+  @@map("loyalty_progress_events")
+}
+
+model Reward {
+  id                        String       @id @default(uuid()) @db.Uuid
+  tenantId                  String       @map("tenant_id") @db.Uuid
+  cafeId                    String       @map("cafe_id") @db.Uuid
+  loyaltyProgramId          String?      @map("loyalty_program_id") @db.Uuid
+  name                      String
+  description               String?
+  rewardType                RewardType   @default(FREE_ITEM) @map("reward_type")
+  pointsRequired            Int          @default(0) @map("points_required")
+  requiredVisits            Int?         @map("required_visits")
+  requiredSpending          Decimal?     @map("required_spending") @db.Decimal(12, 2)
+  maxRedemptionsPerCustomer Int?         @map("max_redemptions_per_customer")
+  configuration             Json?
+  status                    RewardStatus @default(ACTIVE)
+  validFrom                 DateTime?    @map("valid_from")
+  validUntil                DateTime?    @map("valid_until")
+  createdAt                 DateTime     @default(now()) @map("created_at")
+  updatedAt                 DateTime     @updatedAt @map("updated_at")
+  deletedAt                 DateTime?    @map("deleted_at")
+
+  tenant         Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe           Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  loyaltyProgram LoyaltyProgram?    @relation(fields: [loyaltyProgramId], references: [id], onDelete: SetNull)
+  redemptions    RewardRedemption[]
 
   @@index([tenantId, cafeId, status])
   @@map("rewards")
 }
 
 model RewardRedemption {
-  id          String           @id @default(uuid()) @db.Uuid
-  tenantId    String           @map("tenant_id") @db.Uuid
-  membershipId String          @map("membership_id") @db.Uuid
-  rewardId    String           @map("reward_id") @db.Uuid
-  branchId    String?          @map("branch_id") @db.Uuid
-  cashierId   String?          @map("cashier_id") @db.Uuid
-  pointsSpent Int              @map("points_spent")
-  status      RedemptionStatus @default(COMPLETED)
-  redeemedAt  DateTime         @default(now()) @map("redeemed_at")
-  createdAt   DateTime         @default(now()) @map("created_at")
+  id               String           @id @default(uuid()) @db.Uuid
+  tenantId         String           @map("tenant_id") @db.Uuid
+  cafeId           String           @map("cafe_id") @db.Uuid
+  customerId       String           @map("customer_id") @db.Uuid
+  membershipId     String           @map("membership_id") @db.Uuid
+  rewardId         String           @map("reward_id") @db.Uuid
+  purchaseId       String?          @map("purchase_id") @db.Uuid
+  branchId         String?          @map("branch_id") @db.Uuid
+  cashierId        String?          @map("cashier_id") @db.Uuid
+  pointsSpent      Int              @default(0) @map("points_spent")
+  visitsConsumed   Int              @default(0) @map("visits_consumed")
+  spendingConsumed Decimal          @default(0) @map("spending_consumed") @db.Decimal(12, 2)
+  idempotencyKey   String           @map("idempotency_key")
+  status           RedemptionStatus @default(COMPLETED)
+  redeemedAt       DateTime         @default(now()) @map("redeemed_at")
+  createdAt        DateTime         @default(now()) @map("created_at")
 
-  tenant              Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  membership          Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
-  reward              Reward               @relation(fields: [rewardId], references: [id], onDelete: Cascade)
-  branch              Branch?              @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  cashier             User?                @relation("CashierRedemptions", fields: [cashierId], references: [id], onDelete: SetNull)
-  loyaltyTransactions LoyaltyTransaction[]
+  tenant                Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe                  Cafe                   @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer              User                   @relation("CustomerRedemptions", fields: [customerId], references: [id], onDelete: Cascade)
+  membership            Membership             @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  reward                Reward                 @relation(fields: [rewardId], references: [id], onDelete: Cascade)
+  purchase              Purchase?              @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  branch                Branch?                @relation(fields: [branchId], references: [id], onDelete: SetNull)
+  cashier               User?                  @relation("CashierRedemptions", fields: [cashierId], references: [id], onDelete: SetNull)
+  loyaltyTransactions   LoyaltyTransaction[]
+  loyaltyProgressEvents LoyaltyProgressEvent[]
 
-  @@index([tenantId, redeemedAt])
+  @@unique([tenantId, idempotencyKey])
+  @@index([tenantId, cafeId, redeemedAt])
+  @@index([customerId, cafeId, redeemedAt])
   @@index([membershipId])
   @@map("reward_redemptions")
 }

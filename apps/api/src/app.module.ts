@@ -10,8 +10,11 @@ import { AuthModule } from './modules/auth/auth.module';
 import { BranchesModule } from './modules/branches/branches.module';
 import { CafesModule } from './modules/cafes/cafes.module';
 import { HealthModule } from './modules/health/health.module';
+import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { MembershipsModule } from './modules/memberships/memberships.module';
+import { PurchasesModule } from './modules/purchases/purchases.module';
 import { QrModule } from './modules/qr/qr.module';
+import { RewardsModule } from './modules/rewards/rewards.module';
 import { TenantsModule } from './modules/tenants/tenants.module';
 import { VisitsModule } from './modules/visits/visits.module';
 
@@ -40,6 +43,9 @@ import { VisitsModule } from './modules/visits/visits.module';
     MembershipsModule,
     QrModule,
     VisitsModule,
+    LoyaltyModule,
+    RewardsModule,
+    PurchasesModule,
   ],
   providers: [
     {
