@@ -64,8 +64,15 @@ export class QrController {
     @TenantId() tenantId: string,
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: any,
   ) {
-    return this.qrService.getOrCreateBranchQr(tenantId, branchId, user.id);
+    return this.qrService.getOrCreateBranchQr(
+      tenantId,
+      branchId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+    );
   }
 
   @Post('branches/:branchId/reissue')
@@ -80,8 +87,15 @@ export class QrController {
     @TenantId() tenantId: string,
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: any,
   ) {
-    return this.qrService.reissueBranchQr(tenantId, branchId, user.id);
+    return this.qrService.reissueBranchQr(
+      tenantId,
+      branchId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+    );
   }
 
   @Post('branches/:branchId/revoke')
@@ -96,8 +110,15 @@ export class QrController {
     @TenantId() tenantId: string,
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: any,
   ) {
-    return this.qrService.revokeBranchQr(tenantId, branchId, user.id);
+    return this.qrService.revokeBranchQr(
+      tenantId,
+      branchId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+    );
   }
 
   @Post('resolve-customer')

@@ -9,6 +9,7 @@ import {
   Post,
   Put,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import {
@@ -84,9 +85,18 @@ export class MembershipsController {
   listCafeMembers(
     @TenantId() tenantId: string,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Query() query: ListCafeMembersQueryDto,
+    @Req() req: any,
   ) {
-    return this.membershipsService.listCafeMembers(tenantId, cafeId, query);
+    return this.membershipsService.listCafeMembers(
+      tenantId,
+      cafeId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      query,
+    );
   }
 
   @Get(':membershipId')

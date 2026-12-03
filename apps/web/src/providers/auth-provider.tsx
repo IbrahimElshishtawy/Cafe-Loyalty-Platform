@@ -12,7 +12,6 @@ import {
   clearStoredSession,
   getStoredTokens,
   setStoredTenantId,
-  setStoredTokens,
 } from '@/services/api';
 import {
   AuthResponse,
@@ -73,12 +72,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshSession = useCallback(async () => {
-    const { accessToken, tenantId: storedTenant } = getStoredTokens();
-    if (!accessToken) {
-      setUser(null);
-      setLoading(false);
-      return;
-    }
+    const { tenantId: storedTenant } = getStoredTokens();
 
     try {
       const profile = await apiRequest<UserProfile>('/auth/me');
@@ -95,12 +89,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       if (chosenTenant) {
         await loadCafesForTenant(chosenTenant);
+      } else {
+        setCafes([]);
+        setActiveCafeIdState(null);
       }
     } catch {
       clearStoredSession();
       setUser(null);
       setActiveTenantIdState(null);
       setCafes([]);
+      setActiveCafeIdState(null);
     } finally {
       setLoading(false);
     }
@@ -114,6 +112,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     (tenantId: string) => {
       setActiveTenantIdState(tenantId);
       setStoredTenantId(tenantId);
+      setCafes([]);
+      setActiveCafeIdState(null);
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('cl_active_cafe_id');
+      }
       loadCafesForTenant(tenantId);
     },
     [loadCafesForTenant],
@@ -125,12 +128,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const login = async (identifier: string, password: string) => {
-    const res = await apiRequest<AuthResponse>('/auth/login', {
+    await apiRequest<AuthResponse>('/auth/login', {
       method: 'POST',
       body: { identifier, password, deviceInfo: 'Cafe Loyalty Web Dashboard' },
       skipAuth: true,
     });
-    setStoredTokens(res.accessToken, res.refreshToken);
     await refreshSession();
   };
 
@@ -140,30 +142,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     phone?: string;
     password: string;
   }) => {
-    const res = await apiRequest<AuthResponse>('/auth/register', {
+    await apiRequest<AuthResponse>('/auth/register', {
       method: 'POST',
       body: { ...payload, deviceInfo: 'Cafe Loyalty Web Dashboard' },
       skipAuth: true,
     });
-    setStoredTokens(res.accessToken, res.refreshToken);
     await refreshSession();
   };
 
   const logout = async () => {
-    const { refreshToken } = getStoredTokens();
     try {
       await apiRequest('/auth/logout', {
         method: 'POST',
-        body: { refreshToken },
+        body: {},
       });
     } catch {
-      // ignore logout error
+      // ignore logout error — always clear local session state
+    } finally {
+      clearStoredSession();
+      setUser(null);
+      setActiveTenantIdState(null);
+      setCafes([]);
+      setActiveCafeIdState(null);
     }
-    clearStoredSession();
-    setUser(null);
-    setActiveTenantIdState(null);
-    setCafes([]);
-    setActiveCafeIdState(null);
   };
 
   const activeTenant =

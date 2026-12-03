@@ -16,6 +16,7 @@ import {
   VisitStatus,
 } from '@prisma/client';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import {
   decryptToken,
   encryptToken,
@@ -33,6 +34,7 @@ export class QrService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly auditService: AuditService,
   ) {
     this.encryptionKey = this.configService.get<string>(
@@ -117,9 +119,17 @@ export class QrService {
   async getOrCreateBranchQr(
     tenantId: string,
     branchId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
   ) {
-    const branch = await this.assertActiveBranchInTenant(tenantId, branchId);
+    const branch = await this.staffAuth.assertBranchAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      branchId,
+    );
 
     const existing = await this.prisma.qrToken.findFirst({
       where: {
@@ -142,16 +152,31 @@ export class QrService {
       };
     }
 
-    return this.reissueBranchQr(tenantId, branch.id, actorId, true);
+    return this.reissueBranchQr(
+      tenantId,
+      branch.id,
+      actor,
+      staffRole,
+      staffBranchId,
+      true,
+    );
   }
 
   async reissueBranchQr(
     tenantId: string,
     branchId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     isInitial = false,
   ) {
-    const branch = await this.assertActiveBranchInTenant(tenantId, branchId);
+    const branch = await this.staffAuth.assertBranchAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      branchId,
+    );
 
     const rawCode = `br_${generateSecureToken(24)}`;
     const tokenHash = sha256(rawCode);
@@ -169,7 +194,7 @@ export class QrService {
         data: {
           isActive: false,
           revokedAt: new Date(),
-          revokedById: actorId,
+          revokedById: actor.id,
         },
       });
 
@@ -187,7 +212,7 @@ export class QrService {
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: isInitial ? 'BRANCH_QR_ISSUED' : 'BRANCH_QR_REISSUED',
       entityType: 'QrToken',
       entityId: created.id,
@@ -204,14 +229,21 @@ export class QrService {
     };
   }
 
-  async revokeBranchQr(tenantId: string, branchId: string, actorId: string) {
-    const branch = await this.prisma.branch.findFirst({
-      where: { id: branchId, tenantId, deletedAt: null },
-      select: { id: true, cafeId: true },
-    });
-    if (!branch) {
-      throw new NotFoundException('Branch not found');
-    }
+  async revokeBranchQr(
+    tenantId: string,
+    branchId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+  ) {
+    const branch = await this.staffAuth.assertBranchAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      branchId,
+      { requireActive: false },
+    );
 
     const result = await this.prisma.qrToken.updateMany({
       where: {
@@ -224,13 +256,13 @@ export class QrService {
       data: {
         isActive: false,
         revokedAt: new Date(),
-        revokedById: actorId,
+        revokedById: actor.id,
       },
     });
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: 'BRANCH_QR_REVOKED',
       entityType: 'Branch',
       entityId: branch.id,
@@ -289,21 +321,13 @@ export class QrService {
     staffBranchId: string | null | undefined,
     dto: ResolveCustomerQrDto,
   ) {
-    const branch = await this.assertActiveBranchInTenant(
+    const branch = await this.staffAuth.assertBranchAccess(
+      actor,
       tenantId,
+      staffRole,
+      staffBranchId,
       dto.branchId,
     );
-
-    if (
-      actor.platformRole !== PlatformRole.SUPER_ADMIN &&
-      staffRole === TenantRole.CASHIER &&
-      staffBranchId &&
-      staffBranchId !== branch.id
-    ) {
-      throw new ForbiddenException(
-        'Cashier is not authorized to operate at this branch',
-      );
-    }
 
     const customer = await this.resolveCustomerByQrOrThrow(dto.qrCode);
 
@@ -388,26 +412,5 @@ export class QrService {
     }
 
     return token.customer;
-  }
-
-  private async assertActiveBranchInTenant(tenantId: string, branchId: string) {
-    const branch = await this.prisma.branch.findFirst({
-      where: { id: branchId, tenantId, deletedAt: null },
-      include: { cafe: true },
-    });
-
-    if (!branch) {
-      throw new NotFoundException('Branch not found');
-    }
-
-    if (
-      branch.status !== BranchStatus.ACTIVE ||
-      branch.cafe.deletedAt ||
-      branch.cafe.status !== CafeStatus.ACTIVE
-    ) {
-      throw new ForbiddenException('Branch or cafe is currently inactive');
-    }
-
-    return branch;
   }
 }

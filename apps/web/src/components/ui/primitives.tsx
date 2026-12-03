@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { Loader2, X } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw, X } from 'lucide-react';
 
 export function Button({
   children,
@@ -169,6 +169,34 @@ export function EmptyState({
         {description}
       </p>
       {action && <div className="mt-5">{action}</div>}
+    </div>
+  );
+}
+
+export function ErrorBanner({
+  message,
+  onRetry,
+  retryLabel = 'Retry',
+}: {
+  message: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-[var(--error)]/30 bg-[var(--error)]/10 px-4 py-3 text-sm text-[var(--error)]"
+    >
+      <div className="flex items-center gap-2.5">
+        <AlertCircle className="h-4 w-4 shrink-0" />
+        <span className="font-medium">{message}</span>
+      </div>
+      {onRetry && (
+        <Button size="sm" variant="secondary" onClick={onRetry}>
+          <RefreshCw className="h-3.5 w-3.5" />
+          <span>{retryLabel}</span>
+        </Button>
+      )}
     </div>
   );
 }

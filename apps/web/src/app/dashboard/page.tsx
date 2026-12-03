@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
   CheckCircle2,
@@ -21,6 +21,7 @@ import {
 import {
   Button,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   PageHeader,
   StatCard,
@@ -28,7 +29,7 @@ import {
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import {
   CafeVisitStats,
   PaginatedResponse,
@@ -41,41 +42,63 @@ export default function DashboardOverviewPage() {
   const { activeCafe, activeTenantId, activeTenant } = useAuth();
 
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [visitStats, setVisitStats] = useState<CafeVisitStats | null>(null);
   const [membersCount, setMembersCount] = useState(0);
   const [recentPurchases, setRecentPurchases] = useState<PurchaseItem[]>([]);
   const [totalPurchases, setTotalPurchases] = useState(0);
   const [activeRewardsCount, setActiveRewardsCount] = useState(0);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
+  const loadOverview = useCallback(async () => {
     if (!activeCafe || !activeTenantId) {
+      setVisitStats(null);
+      setMembersCount(0);
+      setRecentPurchases([]);
+      setTotalPurchases(0);
+      setActiveRewardsCount(0);
+      setPageError(null);
       setLoading(false);
       return;
     }
 
-    let cancelled = false;
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
+    setPageError(null);
 
     const canViewStats =
       activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
-    Promise.all([
-      canViewStats
-        ? apiRequest<CafeVisitStats>(`/visits/stats/cafe/${activeCafe.id}`).catch(
-            () => null,
-          )
-        : Promise.resolve(null),
-      apiRequest<PaginatedResponse<unknown>>(
-        `/memberships/cafe/${activeCafe.id}?limit=1`,
-      ).catch(() => ({ data: [], meta: { total: 0, page: 1, limit: 1, totalPages: 0 } })),
-      apiRequest<PaginatedResponse<PurchaseItem>>(
-        `/purchases/cafe/${activeCafe.id}?limit=5`,
-      ).catch(() => ({ data: [], meta: { total: 0, page: 1, limit: 5, totalPages: 0 } })),
-      apiRequest<PaginatedResponse<RewardItem>>(
-        `/rewards/cafe/${activeCafe.id}?limit=50`,
-      ).catch(() => ({ data: [], meta: { total: 0, page: 1, limit: 50, totalPages: 0 } })),
-    ]).then(([stats, members, purchases, rewards]) => {
-      if (cancelled) return;
+    try {
+      const [stats, members, purchases, rewards] = await Promise.all([
+        canViewStats
+          ? apiRequest<CafeVisitStats>(`/visits/stats/cafe/${activeCafe.id}`, {
+              signal: controller.signal,
+            }).catch((err) => {
+              if (isAbortError(err)) throw err;
+              return null;
+            })
+          : Promise.resolve(null),
+        apiRequest<PaginatedResponse<unknown>>(
+          `/memberships/cafe/${activeCafe.id}?limit=1`,
+          { signal: controller.signal },
+        ),
+        apiRequest<PaginatedResponse<PurchaseItem>>(
+          `/purchases/cafe/${activeCafe.id}?limit=5`,
+          { signal: controller.signal },
+        ),
+        apiRequest<PaginatedResponse<RewardItem>>(
+          `/rewards/cafe/${activeCafe.id}?limit=50`,
+          { signal: controller.signal },
+        ),
+      ]);
+
+      if (seq !== requestSeqRef.current) return;
       setVisitStats(stats);
       setMembersCount(members.meta.total);
       setRecentPurchases(purchases.data);
@@ -83,13 +106,27 @@ export default function DashboardOverviewPage() {
       setActiveRewardsCount(
         rewards.data.filter((r) => r.status === 'ACTIVE').length,
       );
-      setLoading(false);
-    });
+    } catch (err) {
+      if (isAbortError(err) || seq !== requestSeqRef.current) return;
+      setVisitStats(null);
+      setMembersCount(0);
+      setRecentPurchases([]);
+      setTotalPurchases(0);
+      setActiveRewardsCount(0);
+      setPageError(formatApiError(err, t));
+    } finally {
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
+    }
+  }, [activeCafe, activeTenantId, activeTenant?.role, t]);
 
+  useEffect(() => {
+    loadOverview();
     return () => {
-      cancelled = true;
+      abortRef.current?.abort();
     };
-  }, [activeCafe, activeTenantId, activeTenant?.role]);
+  }, [loadOverview]);
 
   if (!activeCafe) {
     return (
@@ -133,6 +170,14 @@ export default function DashboardOverviewPage() {
           </>
         }
       />
+
+      {pageError && (
+        <ErrorBanner
+          message={pageError}
+          onRetry={loadOverview}
+          retryLabel={t('إعادة المحاولة', 'Retry')}
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={4} />

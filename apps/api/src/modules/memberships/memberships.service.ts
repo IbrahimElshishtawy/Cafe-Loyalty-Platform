@@ -12,6 +12,7 @@ import {
   Prisma,
   QrTokenType,
   TenantMemberStatus,
+  TenantRole,
   TenantStatus,
 } from '@prisma/client';
 import { randomBytes } from 'crypto';
@@ -20,6 +21,7 @@ import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import { sha256 } from '../../common/utilities/crypto.util';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
@@ -34,6 +36,7 @@ import {
 export class MembershipsService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly auditService: AuditService,
   ) {}
 
@@ -211,6 +214,11 @@ export class MembershipsService {
         },
       });
       if (staff && staff.status === TenantMemberStatus.ACTIVE) {
+        if (staff.role === TenantRole.CASHIER && !staff.branchId) {
+          throw new ForbiddenException(
+            'Cashier must be assigned to a branch to access cafe memberships',
+          );
+        }
         if (staff.branchId) {
           const staffBranch = await this.prisma.branch.findFirst({
             where: {
@@ -226,6 +234,17 @@ export class MembershipsService {
             );
           }
         }
+        if (staff.role === TenantRole.CASHIER) {
+          return {
+            ...membership,
+            customer: {
+              id: membership.customer.id,
+              fullName: membership.customer.fullName,
+              phone: membership.customer.phone,
+              email: null,
+            },
+          };
+        }
         return membership;
       }
     }
@@ -236,16 +255,20 @@ export class MembershipsService {
   async listCafeMembers(
     tenantId: string,
     cafeId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     query: ListCafeMembersQueryDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found');
-    }
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
 
+    const isCashier = staffRole === TenantRole.CASHIER;
     const search = query.search?.trim();
     const where: Prisma.MembershipWhereInput = {
       tenantId,
@@ -264,9 +287,15 @@ export class MembershipsService {
               {
                 customer: { phone: { contains: search, mode: 'insensitive' } },
               },
-              {
-                customer: { email: { contains: search, mode: 'insensitive' } },
-              },
+              ...(!isCashier
+                ? [
+                    {
+                      customer: {
+                        email: { contains: search, mode: 'insensitive' as const },
+                      },
+                    },
+                  ]
+                : []),
             ],
           }
         : {}),
@@ -280,7 +309,12 @@ export class MembershipsService {
         orderBy: { joinedAt: 'desc' },
         include: {
           customer: {
-            select: { id: true, fullName: true, email: true, phone: true },
+            select: {
+              id: true,
+              fullName: true,
+              phone: true,
+              email: !isCashier,
+            },
           },
           branch: { select: { id: true, name: true } },
         },
@@ -288,7 +322,19 @@ export class MembershipsService {
       this.prisma.membership.count({ where }),
     ]);
 
-    return buildPaginatedResult(items, total, query.page, query.limit);
+    const normalizedItems = isCashier
+      ? items.map((item) => ({
+          ...item,
+          customer: {
+            id: item.customer.id,
+            fullName: item.customer.fullName,
+            phone: item.customer.phone,
+            email: null,
+          },
+        }))
+      : items;
+
+    return buildPaginatedResult(normalizedItems, total, query.page, query.limit);
   }
 
   async updateStatus(

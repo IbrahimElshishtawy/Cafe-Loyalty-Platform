@@ -13,10 +13,14 @@ export default function LoginPage() {
   const { t } = useAppPreferences();
   const { login } = useAuth();
 
-  const [identifier, setIdentifier] = useState('owner@roastdemo.app');
-  const [password, setPassword] = useState('Owner123456!');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  const showDevDemoHint =
+    process.env.NODE_ENV === 'development' &&
+    process.env.NEXT_PUBLIC_SHOW_DEMO_CREDENTIALS === 'true';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -74,7 +78,7 @@ export default function LoginPage() {
               value={identifier}
               onChange={(e) => setIdentifier(e.target.value)}
               className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3.5 text-sm text-[var(--text-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]"
-              placeholder="owner@roastdemo.app"
+              placeholder="you@cafe.com"
             />
           </div>
 
@@ -96,12 +100,19 @@ export default function LoginPage() {
           </Button>
         </form>
 
-        <div className="mt-5 rounded-[12px] bg-[var(--surface-muted)] p-3 text-xs text-[var(--text-secondary)]">
-          <p className="font-semibold text-[var(--text-primary)]">
-            {t('حساب تجريبي جاهز (Seeded):', 'Demo Seeded Account:')}
-          </p>
-          <p className="mt-0.5 font-mono">owner@roastdemo.app / Owner123456!</p>
-        </div>
+        {showDevDemoHint && (
+          <div className="mt-5 rounded-[12px] bg-[var(--surface-muted)] p-3 text-xs text-[var(--text-secondary)]">
+            <p className="font-semibold text-[var(--text-primary)]">
+              {t('بيئة التطوير المحلية:', 'Local Development Mode:')}
+            </p>
+            <p className="mt-0.5">
+              {t(
+                'استخدم حسابك المسجل أو الحساب التجريبي المهيأ في قاعدة البيانات المحلية.',
+                'Sign in with your registered or locally seeded development account.',
+              )}
+            </p>
+          </div>
+        )}
 
         <p className="mt-5 text-center text-xs text-[var(--text-secondary)]">
           {t('ليس لديك حساب بعد؟', "Don't have an account?")}{' '}

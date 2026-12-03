@@ -146,6 +146,10 @@ export class AuthService {
   }
 
   async refresh(dto: RefreshTokenDto, ipAddress?: string) {
+    if (!dto.refreshToken) {
+      throw new UnauthorizedException('Refresh token is required');
+    }
+
     const refreshSecret =
       this.configService.getOrThrow<string>('JWT_REFRESH_SECRET');
 

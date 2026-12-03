@@ -1,10 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { Gift, Plus, Settings2, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Edit2, Gift, Plus, Power, Settings2, Sparkles } from 'lucide-react';
 import {
   Button,
+  ConfirmDialog,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   Modal,
   PageHeader,
@@ -12,13 +14,14 @@ import {
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import {
   BranchItem,
   LoyaltyProgramItem,
   LoyaltyProgramType,
   PaginatedResponse,
   RewardItem,
+  RewardStatus,
 } from '@/types/api';
 
 export default function LoyaltyAndRewardsPage() {
@@ -30,6 +33,7 @@ export default function LoyaltyAndRewardsPage() {
   const [rewards, setRewards] = useState<RewardItem[]>([]);
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   // Program modal
   const [progModalOpen, setProgModalOpen] = useState(false);
@@ -43,15 +47,22 @@ export default function LoyaltyAndRewardsPage() {
   const [progError, setProgError] = useState<string | null>(null);
   const [progSaving, setProgSaving] = useState(false);
 
-  // Reward modal
+  // Create/Edit Reward modal
   const [rewardModalOpen, setRewardModalOpen] = useState(false);
+  const [editingReward, setEditingReward] = useState<RewardItem | null>(null);
   const [rewardName, setRewardName] = useState('');
   const [rewardDesc, setRewardDesc] = useState('');
   const [pointsRequired, setPointsRequired] = useState('100');
   const [requiredVisits, setRequiredVisits] = useState('');
   const [requiredSpending, setRequiredSpending] = useState('');
+  const [rewardStatus, setRewardStatus] = useState<RewardStatus>('ACTIVE');
   const [rewardError, setRewardError] = useState<string | null>(null);
   const [rewardSaving, setRewardSaving] = useState(false);
+
+  // Toggle reward status confirm
+  const [toggleRewardTarget, setToggleRewardTarget] =
+    useState<RewardItem | null>(null);
+  const [toggleRewardLoading, setToggleRewardLoading] = useState(false);
 
   // Redeem modal
   const [redeemTarget, setRedeemTarget] = useState<RewardItem | null>(null);
@@ -60,42 +71,87 @@ export default function LoyaltyAndRewardsPage() {
   const [redeemMsg, setRedeemMsg] = useState<string | null>(null);
   const [redeemError, setRedeemError] = useState<string | null>(null);
   const [redeemSaving, setRedeemSaving] = useState(false);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const canManage =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
   const loadData = useCallback(async () => {
-    if (!activeCafe) return;
+    if (!activeCafe) {
+      setActiveProgram(null);
+      setRewards([]);
+      setBranches([]);
+      setRedeemBranchId('');
+      setPageError(null);
+      setLoading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
+    setPageError(null);
+    setActiveProgram(null);
+    setRewards([]);
+    setBranches([]);
+
     try {
       const [pRes, rRes, bRes] = await Promise.all([
         apiRequest<{ activeProgram: LoyaltyProgramItem | null }>(
           `/loyalty/programs/cafe/${activeCafe.id}`,
+          { signal: controller.signal },
         ),
         apiRequest<PaginatedResponse<RewardItem>>(
           `/rewards/cafe/${activeCafe.id}?limit=50`,
+          { signal: controller.signal },
         ),
         apiRequest<PaginatedResponse<BranchItem>>(
           `/cafes/${activeCafe.id}/branches?limit=50`,
+          { signal: controller.signal },
         ),
       ]);
+      if (seq !== requestSeqRef.current) return;
+
       setActiveProgram(pRes.activeProgram);
       setRewards(rRes.data);
       setBranches(bRes.data);
-      if (bRes.data[0] && !redeemBranchId) {
-        setRedeemBranchId(bRes.data[0].id);
-      }
+      setRedeemBranchId((prev) => {
+        if (prev && bRes.data.some((b) => b.id === prev)) return prev;
+        if (
+          activeTenant?.branchId &&
+          bRes.data.some((b) => b.id === activeTenant.branchId)
+        ) {
+          return activeTenant.branchId;
+        }
+        return bRes.data[0]?.id ?? '';
+      });
       if (pRes.activeProgram) {
         setProgName(pRes.activeProgram.name);
         setProgType(pRes.activeProgram.type);
       }
+    } catch (err) {
+      if (isAbortError(err) || seq !== requestSeqRef.current) return;
+      setActiveProgram(null);
+      setRewards([]);
+      setBranches([]);
+      setRedeemBranchId('');
+      setPageError(formatApiError(err, t));
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeCafe, redeemBranchId]);
+  }, [activeCafe, activeTenant?.branchId, t]);
 
   useEffect(() => {
     loadData();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadData]);
 
   const handleSaveProgram = async (e: React.FormEvent) => {
@@ -161,43 +217,114 @@ export default function LoyaltyAndRewardsPage() {
     }
   };
 
-  const handleCreateReward = async (e: React.FormEvent) => {
+  const openCreateRewardModal = () => {
+    setEditingReward(null);
+    setRewardName('');
+    setRewardDesc('');
+    setPointsRequired('100');
+    setRequiredVisits('');
+    setRequiredSpending('');
+    setRewardStatus('ACTIVE');
+    setRewardError(null);
+    setRewardModalOpen(true);
+  };
+
+  const openEditRewardModal = (r: RewardItem) => {
+    setEditingReward(r);
+    setRewardName(r.name);
+    setRewardDesc(r.description ?? '');
+    setPointsRequired(String(r.pointsRequired ?? 0));
+    setRequiredVisits(r.requiredVisits ? String(r.requiredVisits) : '');
+    setRequiredSpending(r.requiredSpending ?? '');
+    setRewardStatus(r.status);
+    setRewardError(null);
+    setRewardModalOpen(true);
+  };
+
+  const handleSaveReward = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCafe) return;
     setRewardError(null);
+
+    if (!rewardName.trim()) {
+      setRewardError(t('اسم المكافأة مطلوب', 'Reward name is required'));
+      return;
+    }
+
     setRewardSaving(true);
     try {
-      await apiRequest('/rewards', {
-        method: 'POST',
-        body: {
-          cafeId: activeCafe.id,
-          loyaltyProgramId: activeProgram?.id,
-          name: rewardName,
-          description: rewardDesc || undefined,
-          pointsRequired:
-            activeProgram?.type === 'POINTS_BASED' || !activeProgram
-              ? Number(pointsRequired) || 0
-              : 0,
-          requiredVisits:
-            activeProgram?.type === 'VISITS_BASED'
-              ? Number(requiredVisits) || 1
-              : undefined,
-          requiredSpending:
-            activeProgram?.type === 'SPENDING_BASED' && requiredSpending
-              ? requiredSpending
-              : undefined,
-        },
-      });
+      if (editingReward) {
+        await apiRequest(`/rewards/${editingReward.id}`, {
+          method: 'PATCH',
+          body: {
+            name: rewardName.trim(),
+            description: rewardDesc.trim() || undefined,
+            status: rewardStatus,
+            pointsRequired:
+              activeProgram?.type === 'POINTS_BASED' || !activeProgram
+                ? Number(pointsRequired) || 0
+                : undefined,
+            requiredVisits:
+              activeProgram?.type === 'VISITS_BASED' && requiredVisits
+                ? Number(requiredVisits)
+                : undefined,
+            requiredSpending:
+              activeProgram?.type === 'SPENDING_BASED' && requiredSpending
+                ? requiredSpending
+                : undefined,
+          },
+        });
+      } else {
+        await apiRequest('/rewards', {
+          method: 'POST',
+          body: {
+            cafeId: activeCafe.id,
+            loyaltyProgramId: activeProgram?.id,
+            name: rewardName.trim(),
+            description: rewardDesc.trim() || undefined,
+            pointsRequired:
+              activeProgram?.type === 'POINTS_BASED' || !activeProgram
+                ? Number(pointsRequired) || 0
+                : 0,
+            requiredVisits:
+              activeProgram?.type === 'VISITS_BASED'
+                ? Number(requiredVisits) || 1
+                : undefined,
+            requiredSpending:
+              activeProgram?.type === 'SPENDING_BASED' && requiredSpending
+                ? requiredSpending
+                : undefined,
+          },
+        });
+      }
       setRewardModalOpen(false);
+      setEditingReward(null);
       setRewardName('');
       setRewardDesc('');
       await loadData();
     } catch (err) {
-      setRewardError(
-        err instanceof Error ? err.message : 'Failed to create reward',
-      );
+      setRewardError(formatApiError(err, t));
     } finally {
       setRewardSaving(false);
+    }
+  };
+
+  const handleToggleRewardStatus = async (r: RewardItem) => {
+    const nextStatus: RewardStatus = r.status === 'ACTIVE' ? 'INACTIVE' : 'ACTIVE';
+    setToggleRewardLoading(true);
+    setPageError(null);
+    try {
+      await apiRequest(`/rewards/${r.id}`, {
+        method: 'PATCH',
+        body: { status: nextStatus },
+      });
+      setToggleRewardTarget(null);
+      await loadData();
+    } catch (err) {
+      setToggleRewardTarget(null);
+      setPageError(formatApiError(err, t));
+    } finally {
+      setToggleRewardLoading(false);
     }
   };
 
@@ -208,6 +335,11 @@ export default function LoyaltyAndRewardsPage() {
     setRedeemMsg(null);
     setRedeemSaving(true);
     try {
+      if (!redeemBranchId || !branches.some((b) => b.id === redeemBranchId)) {
+        throw new Error(
+          t('يرجى اختيار فرع صالح', 'Please select a valid branch'),
+        );
+      }
       const trimmed = redeemCustomer.trim();
       const isQr = trimmed.startsWith('cu_');
       await apiRequest('/rewards/redeem', {
@@ -222,7 +354,7 @@ export default function LoyaltyAndRewardsPage() {
       setRedeemMsg(t('تم استبدال المكافأة بنجاح!', 'Reward redeemed successfully!'));
       setRedeemCustomer('');
     } catch (err) {
-      setRedeemError(err instanceof Error ? err.message : 'Redemption failed');
+      setRedeemError(formatApiError(err, t));
     } finally {
       setRedeemSaving(false);
     }
@@ -251,7 +383,7 @@ export default function LoyaltyAndRewardsPage() {
                     : t('إنشاء برنامج ولاء', 'Create Program')}
                 </span>
               </Button>
-              <Button size="sm" onClick={() => setRewardModalOpen(true)}>
+              <Button size="sm" onClick={openCreateRewardModal}>
                 <Plus className="h-4 w-4" />
                 <span>{t('إضافة مكافأة', 'Add Reward')}</span>
               </Button>
@@ -259,6 +391,14 @@ export default function LoyaltyAndRewardsPage() {
           )
         }
       />
+
+      {pageError && (
+        <ErrorBanner
+          message={pageError}
+          onRetry={loadData}
+          retryLabel={t('إعادة المحاولة', 'Retry')}
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={4} />
@@ -337,20 +477,52 @@ export default function LoyaltyAndRewardsPage() {
                       </div>
                     </div>
 
-                    {r.status === 'ACTIVE' && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        className="mt-4 w-full"
-                        onClick={() => {
-                          setRedeemTarget(r);
-                          setRedeemError(null);
-                          setRedeemMsg(null);
-                        }}
-                      >
-                        {t('استبدال لعميل (POS)', 'Redeem for Customer')}
-                      </Button>
-                    )}
+                    <div className="mt-4 flex flex-wrap gap-2">
+                      {r.status === 'ACTIVE' && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          className="flex-1"
+                          onClick={() => {
+                            setRedeemTarget(r);
+                            setRedeemError(null);
+                            setRedeemMsg(null);
+                          }}
+                        >
+                          {t('استبدال لعميل (POS)', 'Redeem for Customer')}
+                        </Button>
+                      )}
+                      {canManage && (
+                        <>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => openEditRewardModal(r)}
+                          >
+                            <Edit2 className="h-3.5 w-3.5" />
+                            <span>{t('تعديل', 'Edit')}</span>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => {
+                              if (r.status === 'ACTIVE') {
+                                setToggleRewardTarget(r);
+                              } else {
+                                handleToggleRewardStatus(r);
+                              }
+                            }}
+                          >
+                            <Power className="h-3.5 w-3.5" />
+                            <span>
+                              {r.status === 'ACTIVE'
+                                ? t('تعطيل', 'Deactivate')
+                                : t('تفعيل', 'Activate')}
+                            </span>
+                          </Button>
+                        </>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -518,18 +690,25 @@ export default function LoyaltyAndRewardsPage() {
         </form>
       </Modal>
 
-      {/* Create Reward Modal */}
+      {/* Create / Edit Reward Modal */}
       <Modal
         open={rewardModalOpen}
-        onClose={() => setRewardModalOpen(false)}
-        title={t('إضافة مكافأة جديدة', 'Create Reward')}
+        onClose={() => {
+          setRewardModalOpen(false);
+          setEditingReward(null);
+        }}
+        title={
+          editingReward
+            ? t('تعديل المكافأة', 'Edit Reward')
+            : t('إضافة مكافأة جديدة', 'Create Reward')
+        }
       >
         {rewardError && (
           <div className="mb-3 rounded-[12px] bg-[var(--error)]/10 p-3 text-xs text-[var(--error)]">
             {rewardError}
           </div>
         )}
-        <form onSubmit={handleCreateReward} className="space-y-4">
+        <form onSubmit={handleSaveReward} className="space-y-4">
           <div>
             <label className="mb-1 block text-xs font-semibold">
               {t('اسم المكافأة', 'Reward Name')}
@@ -603,20 +782,58 @@ export default function LoyaltyAndRewardsPage() {
             </div>
           )}
 
+          {editingReward && (
+            <div>
+              <label className="mb-1 block text-xs font-semibold">
+                {t('الحالة', 'Status')}
+              </label>
+              <select
+                value={rewardStatus}
+                onChange={(e) => setRewardStatus(e.target.value as RewardStatus)}
+                className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+              >
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="INACTIVE">INACTIVE</option>
+                <option value="ARCHIVED">ARCHIVED</option>
+              </select>
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <Button
               type="button"
               variant="secondary"
-              onClick={() => setRewardModalOpen(false)}
+              onClick={() => {
+                setRewardModalOpen(false);
+                setEditingReward(null);
+              }}
             >
               {t('إلغاء', 'Cancel')}
             </Button>
             <Button type="submit" loading={rewardSaving}>
-              {t('إنشاء المكافأة', 'Create Reward')}
+              {editingReward
+                ? t('حفظ التغييرات', 'Save Changes')
+                : t('إنشاء المكافأة', 'Create Reward')}
             </Button>
           </div>
         </form>
       </Modal>
+
+      <ConfirmDialog
+        open={Boolean(toggleRewardTarget)}
+        onClose={() => setToggleRewardTarget(null)}
+        onConfirm={() => {
+          if (toggleRewardTarget) handleToggleRewardStatus(toggleRewardTarget);
+        }}
+        loading={toggleRewardLoading}
+        title={t('تعطيل المكافأة', 'Deactivate Reward')}
+        description={t(
+          'لن يتمكن العملاء من استبدال هذه المكافأة حتى يتم إعادة تفعيلها. هل تريد المتابعة؟',
+          'Customers will not be able to redeem this reward until reactivated. Continue?',
+        )}
+        confirmLabel={t('نعم، تعطيل', 'Confirm Deactivate')}
+        cancelLabel={t('إلغاء', 'Cancel')}
+      />
 
       {/* Redeem Reward Modal */}
       <Modal

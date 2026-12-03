@@ -12,28 +12,28 @@ export class ApiError extends Error {
   }
 }
 
-const STORAGE_ACCESS = 'cl_access_token';
-const STORAGE_REFRESH = 'cl_refresh_token';
 const STORAGE_TENANT = 'cl_active_tenant_id';
+const STORAGE_CAFE = 'cl_active_cafe_id';
+
+let inMemoryCsrfToken: string | null = null;
+
+function getCsrfToken(): string | null {
+  if (inMemoryCsrfToken) return inMemoryCsrfToken;
+  if (typeof document === 'undefined') return null;
+  const match = document.cookie
+    .split(';')
+    .map((c) => c.trim())
+    .find((c) => c.startsWith('cl_csrf='));
+  return match ? decodeURIComponent(match.slice('cl_csrf='.length)) : null;
+}
 
 export function getStoredTokens() {
   if (typeof window === 'undefined') {
-    return { accessToken: null, refreshToken: null, tenantId: null };
+    return { tenantId: null };
   }
   return {
-    accessToken: localStorage.getItem(STORAGE_ACCESS),
-    refreshToken: localStorage.getItem(STORAGE_REFRESH),
     tenantId: localStorage.getItem(STORAGE_TENANT),
   };
-}
-
-export function setStoredTokens(
-  accessToken: string,
-  refreshToken: string,
-) {
-  if (typeof window === 'undefined') return;
-  localStorage.setItem(STORAGE_ACCESS, accessToken);
-  localStorage.setItem(STORAGE_REFRESH, refreshToken);
 }
 
 export function setStoredTenantId(tenantId: string | null) {
@@ -46,35 +46,102 @@ export function setStoredTenantId(tenantId: string | null) {
 }
 
 export function clearStoredSession() {
+  inMemoryCsrfToken = null;
   if (typeof window === 'undefined') return;
-  localStorage.removeItem(STORAGE_ACCESS);
-  localStorage.removeItem(STORAGE_REFRESH);
+  // Also purge any legacy localStorage JWT keys from prior builds
+  localStorage.removeItem('cl_access_token');
+  localStorage.removeItem('cl_refresh_token');
   localStorage.removeItem(STORAGE_TENANT);
+  localStorage.removeItem(STORAGE_CAFE);
 }
 
-async function tryRefreshToken(): Promise<string | null> {
-  const { refreshToken } = getStoredTokens();
-  if (!refreshToken) return null;
+export function isAbortError(err: unknown): boolean {
+  return (
+    err instanceof DOMException && err.name === 'AbortError'
+  ) || (err instanceof Error && err.name === 'AbortError');
+}
 
-  try {
-    const res = await fetch(`${API_BASE}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ refreshToken }),
-    });
-    if (!res.ok) {
-      clearStoredSession();
-      return null;
+export function formatApiError(
+  err: unknown,
+  t: (ar: string, en: string) => string,
+): string {
+  if (err instanceof ApiError) {
+    if (err.statusCode === 0) {
+      return t(
+        'تعذر الاتصال بالخادم. تحقق من اتصالك بالإنترنت وحاول مجدداً.',
+        'Network error: unable to reach the server. Please try again.',
+      );
     }
-    const data = await res.json();
-    if (data.accessToken && data.refreshToken) {
-      setStoredTokens(data.accessToken, data.refreshToken);
-      return data.accessToken as string;
+    if (err.statusCode === 401) {
+      return t(
+        'انتهت جلستك. يرجى تسجيل الدخول مرة أخرى.',
+        'Your session has expired. Please sign in again.',
+      );
     }
-    return null;
-  } catch {
-    return null;
+    if (err.statusCode === 403) {
+      return err.message || t(
+        'ليست لديك صلاحية للوصول إلى هذا المورد.',
+        'You do not have permission to access this resource.',
+      );
+    }
+    if (err.statusCode === 404) {
+      return err.message || t(
+        'المورد المطلوب غير موجود.',
+        'The requested resource was not found.',
+      );
+    }
+    if (err.statusCode === 409) {
+      return err.message || t(
+        'تعارض في البيانات. قد يكون السجل موجوداً بالفعل.',
+        'Conflict: this record already exists or was modified.',
+      );
+    }
+    if (err.statusCode >= 500) {
+      return t(
+        'حدث خطأ غير متوقع في الخادم. يرجى المحاولة لاحقاً.',
+        'Server error occurred. Please try again later.',
+      );
+    }
+    return err.message;
   }
+  if (err instanceof Error) return err.message;
+  return t('حدث خطأ غير متوقع', 'An unexpected error occurred');
+}
+
+let refreshInFlight: Promise<boolean> | null = null;
+
+async function tryRefreshToken(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+
+  refreshInFlight = (async () => {
+    try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      const csrf = getCsrfToken();
+      if (csrf) headers['X-CSRF-Token'] = csrf;
+
+      const res = await fetch(`${API_BASE}/auth/refresh`, {
+        method: 'POST',
+        headers,
+        credentials: 'include',
+        body: JSON.stringify({}),
+      });
+      if (!res.ok) {
+        clearStoredSession();
+        return false;
+      }
+      const nextCsrf = res.headers.get('X-CSRF-Token');
+      if (nextCsrf) inMemoryCsrfToken = nextCsrf;
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+
+  return refreshInFlight;
 }
 
 export interface ApiRequestOptions {
@@ -82,6 +149,7 @@ export interface ApiRequestOptions {
   body?: unknown;
   tenantId?: string | null;
   skipAuth?: boolean;
+  signal?: AbortSignal;
 }
 
 export async function apiRequest<T>(
@@ -89,13 +157,17 @@ export async function apiRequest<T>(
   options: ApiRequestOptions = {},
   _retried = false,
 ): Promise<T> {
-  const { accessToken, tenantId: storedTenantId } = getStoredTokens();
+  const { tenantId: storedTenantId } = getStoredTokens();
+  const method = options.method ?? 'GET';
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
 
-  if (!options.skipAuth && accessToken) {
-    headers['Authorization'] = `Bearer ${accessToken}`;
+  if (method !== 'GET') {
+    const csrf = getCsrfToken();
+    if (csrf) {
+      headers['X-CSRF-Token'] = csrf;
+    }
   }
 
   const effectiveTenant =
@@ -104,21 +176,41 @@ export async function apiRequest<T>(
     headers['X-Tenant-Id'] = effectiveTenant;
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: options.method ?? 'GET',
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      credentials: 'include',
+      signal: options.signal,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch (err) {
+    if (isAbortError(err)) throw err;
+    throw new ApiError(0, 'Network error: unable to reach server');
+  }
+
+  const nextCsrf = res.headers.get('X-CSRF-Token');
+  if (nextCsrf) {
+    inMemoryCsrfToken = nextCsrf;
+  }
 
   if (res.status === 401 && !options.skipAuth && !_retried) {
-    const newToken = await tryRefreshToken();
-    if (newToken) {
+    const refreshed = await tryRefreshToken();
+    if (refreshed) {
       return apiRequest<T>(path, options, true);
     }
   }
 
   const text = await res.text();
-  const parsed = text ? JSON.parse(text) : null;
+  let parsed: any = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = { message: text };
+    }
+  }
 
   if (!res.ok) {
     const msg = Array.isArray(parsed?.message)

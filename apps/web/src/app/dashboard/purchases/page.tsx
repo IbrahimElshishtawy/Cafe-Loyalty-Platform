@@ -1,11 +1,12 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plus, Receipt, RotateCcw } from 'lucide-react';
 import {
   Button,
   ConfirmDialog,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   Modal,
   PageHeader,
@@ -13,7 +14,7 @@ import {
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import {
   BranchItem,
   PaginatedResponse,
@@ -28,6 +29,7 @@ export default function PurchasesPage() {
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   const [posOpen, setPosOpen] = useState(false);
   const [branchId, setBranchId] = useState('');
@@ -40,13 +42,32 @@ export default function PurchasesPage() {
 
   const [refundTarget, setRefundTarget] = useState<PurchaseItem | null>(null);
   const [refundLoading, setRefundLoading] = useState(false);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const canRefund =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
   const loadData = useCallback(async () => {
-    if (!activeCafe) return;
+    if (!activeCafe) {
+      setPurchases([]);
+      setBranches([]);
+      setBranchId('');
+      setPageError(null);
+      setLoading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
+    setPageError(null);
+    setPurchases([]);
+    setBranches([]);
+
     try {
       const params = new URLSearchParams({ limit: '30' });
       if (statusFilter) params.set('status', statusFilter);
@@ -54,23 +75,46 @@ export default function PurchasesPage() {
       const [pRes, bRes] = await Promise.all([
         apiRequest<PaginatedResponse<PurchaseItem>>(
           `/purchases/cafe/${activeCafe.id}?${params.toString()}`,
+          { signal: controller.signal },
         ),
         apiRequest<PaginatedResponse<BranchItem>>(
           `/cafes/${activeCafe.id}/branches?limit=50`,
+          { signal: controller.signal },
         ),
       ]);
+
+      if (seq !== requestSeqRef.current) return;
+
       setPurchases(pRes.data);
       setBranches(bRes.data);
-      if (bRes.data[0] && !branchId) {
-        setBranchId(bRes.data[0].id);
-      }
+      setBranchId((prev) => {
+        if (prev && bRes.data.some((b) => b.id === prev)) return prev;
+        if (
+          activeTenant?.branchId &&
+          bRes.data.some((b) => b.id === activeTenant.branchId)
+        ) {
+          return activeTenant.branchId;
+        }
+        return bRes.data[0]?.id ?? '';
+      });
+    } catch (err) {
+      if (isAbortError(err) || seq !== requestSeqRef.current) return;
+      setPurchases([]);
+      setBranches([]);
+      setBranchId('');
+      setPageError(formatApiError(err, t));
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeCafe, statusFilter, branchId]);
+  }, [activeCafe, statusFilter, activeTenant?.branchId, t]);
 
   useEffect(() => {
     loadData();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadData]);
 
   const handleCreatePurchase = async (e: React.FormEvent) => {
@@ -80,6 +124,11 @@ export default function PurchasesPage() {
     setPosSubmitting(true);
 
     try {
+      if (!branchId || !branches.some((b) => b.id === branchId)) {
+        throw new Error(
+          t('يرجى اختيار فرع صالح قبل تسجيل الشراء', 'Please select a valid branch before recording a purchase'),
+        );
+      }
       const trimmed = customerInput.trim();
       const isQr = trimmed.startsWith('cu_');
       const idempotencyKey = `web-pos-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -110,7 +159,7 @@ export default function PurchasesPage() {
       setCustomerInput('');
       await loadData();
     } catch (err) {
-      setPosError(err instanceof Error ? err.message : 'Failed to record purchase');
+      setPosError(formatApiError(err, t));
     } finally {
       setPosSubmitting(false);
     }
@@ -119,6 +168,7 @@ export default function PurchasesPage() {
   const handleConfirmRefund = async () => {
     if (!refundTarget) return;
     setRefundLoading(true);
+    setPageError(null);
     try {
       await apiRequest(`/purchases/${refundTarget.id}/refund`, {
         method: 'POST',
@@ -129,6 +179,9 @@ export default function PurchasesPage() {
       });
       setRefundTarget(null);
       await loadData();
+    } catch (err) {
+      setRefundTarget(null);
+      setPageError(formatApiError(err, t));
     } finally {
       setRefundLoading(false);
     }
@@ -161,6 +214,14 @@ export default function PurchasesPage() {
           <option value="REFUNDED">REFUNDED</option>
         </select>
       </div>
+
+      {pageError && (
+        <ErrorBanner
+          message={pageError}
+          onRetry={loadData}
+          retryLabel={t('إعادة المحاولة', 'Retry')}
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={5} />

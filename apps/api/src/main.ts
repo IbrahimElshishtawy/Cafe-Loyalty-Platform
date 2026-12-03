@@ -13,6 +13,8 @@ async function bootstrap() {
   app.enableCors({
     origin: configService.get<string>('CORS_ORIGIN', 'http://localhost:3001'),
     credentials: true,
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Tenant-Id', 'X-CSRF-Token'],
+    exposedHeaders: ['X-CSRF-Token'],
   });
 
   app.setGlobalPrefix('api/v1');

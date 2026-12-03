@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { MapPin, Plus, Store, UserPlus } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Edit2, MapPin, Plus, Store, UserPlus } from 'lucide-react';
 import {
   Button,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   Modal,
   PageHeader,
@@ -12,7 +13,7 @@ import {
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import {
   BranchItem,
   PaginatedResponse,
@@ -27,11 +28,14 @@ export default function BranchesAndStaffPage() {
   const [branches, setBranches] = useState<BranchItem[]>([]);
   const [staff, setStaff] = useState<TenantMemberItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   const [branchModalOpen, setBranchModalOpen] = useState(false);
+  const [editingBranch, setEditingBranch] = useState<BranchItem | null>(null);
   const [branchName, setBranchName] = useState('');
   const [branchAddress, setBranchAddress] = useState('');
   const [geofenceRadius, setGeofenceRadius] = useState('200');
+  const [branchStatus, setBranchStatus] = useState<'ACTIVE' | 'INACTIVE'>('ACTIVE');
   const [branchError, setBranchError] = useState<string | null>(null);
   const [branchSaving, setBranchSaving] = useState(false);
 
@@ -42,65 +46,137 @@ export default function BranchesAndStaffPage() {
   const [staffError, setStaffError] = useState<string | null>(null);
   const [staffSaving, setStaffSaving] = useState(false);
 
+  const [editingStaff, setEditingStaff] = useState<TenantMemberItem | null>(null);
+  const [editStaffRole, setEditStaffRole] = useState<TenantRole>('CASHIER');
+  const [editStaffBranchId, setEditStaffBranchId] = useState('');
+  const [editStaffStatus, setEditStaffStatus] = useState('ACTIVE');
+  const [editStaffError, setEditStaffError] = useState<string | null>(null);
+  const [editStaffSaving, setEditStaffSaving] = useState(false);
+
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const isOwner = activeTenant?.role === 'OWNER';
   const canManage =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
   const loadData = useCallback(async () => {
-    if (!activeCafe || !activeTenantId) return;
+    if (!activeCafe || !activeTenantId) {
+      setBranches([]);
+      setStaff([]);
+      setStaffBranchId('');
+      setPageError(null);
+      setLoading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
+    setPageError(null);
+    setBranches([]);
+    setStaff([]);
+
     try {
       const [bRes, sRes] = await Promise.all([
         apiRequest<PaginatedResponse<BranchItem>>(
           `/cafes/${activeCafe.id}/branches?limit=50`,
+          { signal: controller.signal },
         ),
         canManage
           ? apiRequest<PaginatedResponse<TenantMemberItem>>(
               `/tenants/${activeTenantId}/members?limit=50`,
-            ).catch(() => ({
-              data: [],
-              meta: { total: 0, page: 1, limit: 50, totalPages: 0 },
-            }))
+              { signal: controller.signal },
+            )
           : Promise.resolve({
               data: [],
               meta: { total: 0, page: 1, limit: 50, totalPages: 0 },
             }),
       ]);
+      if (seq !== requestSeqRef.current) return;
+
       setBranches(bRes.data);
       setStaff(sRes.data);
-      if (bRes.data[0] && !staffBranchId) {
-        setStaffBranchId(bRes.data[0].id);
-      }
+      setStaffBranchId((prev) => {
+        if (prev && bRes.data.some((b) => b.id === prev)) return prev;
+        return bRes.data[0]?.id ?? '';
+      });
+    } catch (err) {
+      if (isAbortError(err) || seq !== requestSeqRef.current) return;
+      setBranches([]);
+      setStaff([]);
+      setStaffBranchId('');
+      setPageError(formatApiError(err, t));
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeCafe, activeTenantId, canManage, staffBranchId]);
+  }, [activeCafe, activeTenantId, canManage, t]);
 
   useEffect(() => {
     loadData();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [loadData]);
 
-  const handleCreateBranch = async (e: React.FormEvent) => {
+  const openCreateBranchModal = () => {
+    setEditingBranch(null);
+    setBranchName('');
+    setBranchAddress('');
+    setGeofenceRadius('200');
+    setBranchStatus('ACTIVE');
+    setBranchError(null);
+    setBranchModalOpen(true);
+  };
+
+  const openEditBranchModal = (b: BranchItem) => {
+    setEditingBranch(b);
+    setBranchName(b.name);
+    setBranchAddress(b.address ?? '');
+    setGeofenceRadius(String(b.geofenceRadius ?? 200));
+    setBranchStatus(b.status);
+    setBranchError(null);
+    setBranchModalOpen(true);
+  };
+
+  const handleSaveBranch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCafe) return;
     setBranchError(null);
     setBranchSaving(true);
     try {
-      await apiRequest(`/cafes/${activeCafe.id}/branches`, {
-        method: 'POST',
-        body: {
-          name: branchName,
-          address: branchAddress || undefined,
-          geofenceRadius: Number(geofenceRadius) || 200,
-        },
-      });
+      if (editingBranch) {
+        await apiRequest(`/branches/${editingBranch.id}`, {
+          method: 'PATCH',
+          body: {
+            name: branchName.trim(),
+            address: branchAddress.trim() || undefined,
+            geofenceRadius: Number(geofenceRadius) || 200,
+            status: branchStatus,
+          },
+        });
+      } else {
+        await apiRequest(`/cafes/${activeCafe.id}/branches`, {
+          method: 'POST',
+          body: {
+            name: branchName.trim(),
+            address: branchAddress.trim() || undefined,
+            geofenceRadius: Number(geofenceRadius) || 200,
+          },
+        });
+      }
       setBranchModalOpen(false);
+      setEditingBranch(null);
       setBranchName('');
       setBranchAddress('');
       await loadData();
     } catch (err) {
-      setBranchError(
-        err instanceof Error ? err.message : 'Failed to create branch',
-      );
+      setBranchError(formatApiError(err, t));
     } finally {
       setBranchSaving(false);
     }
@@ -112,21 +188,56 @@ export default function BranchesAndStaffPage() {
     setStaffError(null);
     setStaffSaving(true);
     try {
+      const effectiveBranchId =
+        staffBranchId && branches.some((b) => b.id === staffBranchId)
+          ? staffBranchId
+          : undefined;
       await apiRequest(`/tenants/${activeTenantId}/members`, {
         method: 'POST',
         body: {
-          identifier: staffIdentifier,
+          identifier: staffIdentifier.trim(),
           role: staffRole,
-          branchId: staffBranchId || undefined,
+          branchId: effectiveBranchId,
         },
       });
       setStaffModalOpen(false);
       setStaffIdentifier('');
       await loadData();
     } catch (err) {
-      setStaffError(err instanceof Error ? err.message : 'Failed to add staff');
+      setStaffError(formatApiError(err, t));
     } finally {
       setStaffSaving(false);
+    }
+  };
+
+  const openEditStaffModal = (m: TenantMemberItem) => {
+    setEditingStaff(m);
+    setEditStaffRole(m.role);
+    setEditStaffBranchId(m.branchId ?? '');
+    setEditStaffStatus(m.status);
+    setEditStaffError(null);
+  };
+
+  const handleUpdateStaff = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTenantId || !editingStaff) return;
+    setEditStaffError(null);
+    setEditStaffSaving(true);
+    try {
+      await apiRequest(`/tenants/${activeTenantId}/members/${editingStaff.id}`, {
+        method: 'PATCH',
+        body: {
+          role: editStaffRole,
+          status: editStaffStatus,
+          ...(editStaffBranchId ? { branchId: editStaffBranchId } : {}),
+        },
+      });
+      setEditingStaff(null);
+      await loadData();
+    } catch (err) {
+      setEditStaffError(formatApiError(err, t));
+    } finally {
+      setEditStaffSaving(false);
     }
   };
 
@@ -149,7 +260,7 @@ export default function BranchesAndStaffPage() {
                 <UserPlus className="h-4 w-4" />
                 <span>{t('إضافة موظف', 'Add Staff')}</span>
               </Button>
-              <Button size="sm" onClick={() => setBranchModalOpen(true)}>
+              <Button size="sm" onClick={openCreateBranchModal}>
                 <Plus className="h-4 w-4" />
                 <span>{t('إضافة فرع', 'Add Branch')}</span>
               </Button>
@@ -157,6 +268,14 @@ export default function BranchesAndStaffPage() {
           )
         }
       />
+
+      {pageError && (
+        <ErrorBanner
+          message={pageError}
+          onRetry={loadData}
+          retryLabel={t('إعادة المحاولة', 'Retry')}
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={4} />
@@ -193,9 +312,21 @@ export default function BranchesAndStaffPage() {
                         <span>{b.address}</span>
                       </p>
                     )}
-                    <p className="mt-3 text-xs text-[var(--text-secondary)]">
-                      {t('نطاق Geofence:', 'Geofence Radius:')} {b.geofenceRadius}m
-                    </p>
+                    <div className="mt-3 flex items-center justify-between gap-2">
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        {t('نطاق Geofence:', 'Geofence Radius:')} {b.geofenceRadius}m
+                      </p>
+                      {canManage && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => openEditBranchModal(b)}
+                        >
+                          <Edit2 className="h-3.5 w-3.5" />
+                          <span>{t('تعديل', 'Edit')}</span>
+                        </Button>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -216,6 +347,9 @@ export default function BranchesAndStaffPage() {
                       <th className="px-4 py-3 text-start">{t('الدور', 'Role')}</th>
                       <th className="px-4 py-3 text-start">{t('الفرع المخصص', 'Assigned Branch')}</th>
                       <th className="px-4 py-3 text-start">{t('الحالة', 'Status')}</th>
+                      {isOwner && (
+                        <th className="px-4 py-3 text-end">{t('إجراء', 'Action')}</th>
+                      )}
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--border)]">
@@ -236,6 +370,18 @@ export default function BranchesAndStaffPage() {
                         <td className="px-4 py-3.5">
                           <StatusBadge status={m.status} />
                         </td>
+                        {isOwner && (
+                          <td className="px-4 py-3.5 text-end">
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => openEditStaffModal(m)}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" />
+                              <span>{t('تعديل', 'Edit')}</span>
+                            </Button>
+                          </td>
+                        )}
                       </tr>
                     ))}
                   </tbody>
@@ -246,18 +392,25 @@ export default function BranchesAndStaffPage() {
         </div>
       )}
 
-      {/* Add Branch Modal */}
+      {/* Add / Edit Branch Modal */}
       <Modal
         open={branchModalOpen}
-        onClose={() => setBranchModalOpen(false)}
-        title={t('إضافة فرع جديد', 'Add New Branch')}
+        onClose={() => {
+          setBranchModalOpen(false);
+          setEditingBranch(null);
+        }}
+        title={
+          editingBranch
+            ? t('تعديل بيانات الفرع', 'Edit Branch')
+            : t('إضافة فرع جديد', 'Add New Branch')
+        }
       >
         {branchError && (
           <div className="mb-3 rounded-[12px] bg-[var(--error)]/10 p-3 text-xs text-[var(--error)]">
             {branchError}
           </div>
         )}
-        <form onSubmit={handleCreateBranch} className="space-y-4">
+        <form onSubmit={handleSaveBranch} className="space-y-4">
           <div>
             <label className="mb-1 block text-xs font-semibold">
               {t('اسم الفرع', 'Branch Name')}
@@ -295,16 +448,38 @@ export default function BranchesAndStaffPage() {
               className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3.5 text-sm"
             />
           </div>
+          {editingBranch && (
+            <div>
+              <label className="mb-1 block text-xs font-semibold">
+                {t('حالة الفرع', 'Branch Status')}
+              </label>
+              <select
+                value={branchStatus}
+                onChange={(e) =>
+                  setBranchStatus(e.target.value as 'ACTIVE' | 'INACTIVE')
+                }
+                className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+              >
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="INACTIVE">INACTIVE</option>
+              </select>
+            </div>
+          )}
           <div className="flex justify-end gap-2">
             <Button
               type="button"
               variant="secondary"
-              onClick={() => setBranchModalOpen(false)}
+              onClick={() => {
+                setBranchModalOpen(false);
+                setEditingBranch(null);
+              }}
             >
               {t('إلغاء', 'Cancel')}
             </Button>
             <Button type="submit" loading={branchSaving}>
-              {t('إنشاء الفرع', 'Create Branch')}
+              {editingBranch
+                ? t('حفظ التغييرات', 'Save Changes')
+                : t('إنشاء الفرع', 'Create Branch')}
             </Button>
           </div>
         </form>
@@ -346,7 +521,7 @@ export default function BranchesAndStaffPage() {
             >
               <option value="CASHIER">CASHIER</option>
               <option value="MANAGER">MANAGER</option>
-              <option value="OWNER">OWNER</option>
+              {isOwner && <option value="OWNER">OWNER</option>}
             </select>
           </div>
           <div>
@@ -378,6 +553,87 @@ export default function BranchesAndStaffPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Edit Staff Modal (OWNER only) */}
+      <Modal
+        open={Boolean(editingStaff)}
+        onClose={() => setEditingStaff(null)}
+        title={t('تعديل صلاحيات الموظف', 'Edit Staff Member')}
+      >
+        {editStaffError && (
+          <div className="mb-3 rounded-[12px] bg-[var(--error)]/10 p-3 text-xs text-[var(--error)]">
+            {editStaffError}
+          </div>
+        )}
+        {editingStaff && (
+          <form onSubmit={handleUpdateStaff} className="space-y-4">
+            <div className="rounded-[12px] bg-[var(--bg)] p-3 text-xs">
+              <p className="font-semibold text-[var(--text-primary)]">
+                {editingStaff.user.fullName}
+              </p>
+              <p className="text-[var(--text-secondary)]">
+                {editingStaff.user.email ?? editingStaff.user.phone}
+              </p>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold">
+                {t('الدور', 'Role')}
+              </label>
+              <select
+                value={editStaffRole}
+                onChange={(e) => setEditStaffRole(e.target.value as TenantRole)}
+                className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+              >
+                <option value="CASHIER">CASHIER</option>
+                <option value="MANAGER">MANAGER</option>
+                <option value="OWNER">OWNER</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold">
+                {t('الفرع المخصص', 'Assigned Branch')}
+              </label>
+              <select
+                value={editStaffBranchId}
+                onChange={(e) => setEditStaffBranchId(e.target.value)}
+                className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+              >
+                <option value="">{t('كل الفروع', 'All Branches')}</option>
+                {branches.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-semibold">
+                {t('الحالة', 'Status')}
+              </label>
+              <select
+                value={editStaffStatus}
+                onChange={(e) => setEditStaffStatus(e.target.value)}
+                className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
+              >
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="SUSPENDED">SUSPENDED</option>
+              </select>
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => setEditingStaff(null)}
+              >
+                {t('إلغاء', 'Cancel')}
+              </Button>
+              <Button type="submit" loading={editStaffSaving}>
+                {t('حفظ التغييرات', 'Save Changes')}
+              </Button>
+            </div>
+          </form>
+        )}
       </Modal>
     </div>
   );

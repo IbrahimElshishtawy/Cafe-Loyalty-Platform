@@ -4,6 +4,10 @@ import { PassportStrategy } from '@nestjs/passport';
 import { UserStatus } from '@prisma/client';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { AuthenticatedUser } from '../../../common/decorators/current-user.decorator';
+import {
+  ACCESS_COOKIE_NAME,
+  parseCookies,
+} from '../../../common/utilities/cookie.util';
 import { PrismaService } from '../../../database/prisma.service';
 
 export interface JwtPayload {
@@ -19,7 +23,10 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     private readonly prisma: PrismaService,
   ) {
     super({
-      jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
+      jwtFromRequest: ExtractJwt.fromExtractors([
+        ExtractJwt.fromAuthHeaderAsBearerToken(),
+        (req) => parseCookies(req?.headers?.cookie)[ACCESS_COOKIE_NAME] ?? null,
+      ]),
       ignoreExpiration: false,
       secretOrKey: configService.getOrThrow<string>('JWT_ACCESS_SECRET'),
     });

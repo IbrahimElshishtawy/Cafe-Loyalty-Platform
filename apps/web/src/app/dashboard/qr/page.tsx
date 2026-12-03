@@ -1,18 +1,19 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Coffee, Printer, RefreshCw, ShieldAlert } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   Button,
   ConfirmDialog,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   PageHeader,
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import { BranchItem, BranchQrResponse, PaginatedResponse } from '@/types/api';
 
 export default function QrManagementPage() {
@@ -23,37 +24,85 @@ export default function QrManagementPage() {
   const [selectedBranchId, setSelectedBranchId] = useState<string>('');
   const [qrData, setQrData] = useState<BranchQrResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [reissueOpen, setReissueOpen] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
+  const branchReqSeqRef = useRef(0);
+  const qrReqSeqRef = useRef(0);
 
   const canManage =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
-  useEffect(() => {
-    if (!activeCafe) return;
-    setLoading(true);
-    apiRequest<PaginatedResponse<BranchItem>>(
-      `/cafes/${activeCafe.id}/branches?limit=50`,
-    )
-      .then((res) => {
-        setBranches(res.data);
-        if (res.data[0]) setSelectedBranchId(res.data[0].id);
-        else setLoading(false);
-      })
-      .catch(() => setLoading(false));
-  }, [activeCafe]);
-
-  const fetchBranchQr = useCallback(async (branchId: string) => {
-    setLoading(true);
-    try {
-      const data = await apiRequest<BranchQrResponse>(`/qr/branches/${branchId}`);
-      setQrData(data);
-    } catch {
+  const loadBranches = useCallback(async () => {
+    if (!activeCafe) {
+      setBranches([]);
+      setSelectedBranchId('');
       setQrData(null);
-    } finally {
+      setPageError(null);
+      setLoading(false);
+      return;
+    }
+
+    const seq = ++branchReqSeqRef.current;
+    const controller = new AbortController();
+    setLoading(true);
+    setPageError(null);
+    setBranches([]);
+    setSelectedBranchId('');
+    setQrData(null);
+
+    try {
+      const res = await apiRequest<PaginatedResponse<BranchItem>>(
+        `/cafes/${activeCafe.id}/branches?limit=50`,
+        { signal: controller.signal },
+      );
+      if (seq !== branchReqSeqRef.current) return;
+      setBranches(res.data);
+      const preferred =
+        activeTenant?.branchId &&
+        res.data.some((b) => b.id === activeTenant.branchId)
+          ? activeTenant.branchId
+          : res.data[0]?.id ?? '';
+      setSelectedBranchId(preferred);
+      if (!preferred) setLoading(false);
+    } catch (err) {
+      if (isAbortError(err) || seq !== branchReqSeqRef.current) return;
+      setBranches([]);
+      setSelectedBranchId('');
+      setQrData(null);
+      setPageError(formatApiError(err, t));
       setLoading(false);
     }
-  }, []);
+  }, [activeCafe, activeTenant?.branchId, t]);
+
+  useEffect(() => {
+    loadBranches();
+  }, [loadBranches]);
+
+  const fetchBranchQr = useCallback(
+    async (branchId: string) => {
+      const seq = ++qrReqSeqRef.current;
+      setLoading(true);
+      setPageError(null);
+      setQrData(null);
+      try {
+        const data = await apiRequest<BranchQrResponse>(
+          `/qr/branches/${branchId}`,
+        );
+        if (seq !== qrReqSeqRef.current) return;
+        setQrData(data);
+      } catch (err) {
+        if (isAbortError(err) || seq !== qrReqSeqRef.current) return;
+        setQrData(null);
+        setPageError(formatApiError(err, t));
+      } finally {
+        if (seq === qrReqSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [t],
+  );
 
   useEffect(() => {
     if (selectedBranchId) {
@@ -64,6 +113,7 @@ export default function QrManagementPage() {
   const handleReissue = async () => {
     if (!selectedBranchId) return;
     setActionLoading(true);
+    setPageError(null);
     try {
       const data = await apiRequest<BranchQrResponse>(
         `/qr/branches/${selectedBranchId}/reissue`,
@@ -71,6 +121,9 @@ export default function QrManagementPage() {
       );
       setQrData(data);
       setReissueOpen(false);
+    } catch (err) {
+      setReissueOpen(false);
+      setPageError(formatApiError(err, t));
     } finally {
       setActionLoading(false);
     }
@@ -132,6 +185,18 @@ export default function QrManagementPage() {
           </div>
         )}
       </div>
+
+      {pageError && (
+        <div className="no-print">
+          <ErrorBanner
+            message={pageError}
+            onRetry={() =>
+              selectedBranchId ? fetchBranchQr(selectedBranchId) : loadBranches()
+            }
+            retryLabel={t('إعادة المحاولة', 'Retry')}
+          />
+        </div>
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={3} />

@@ -1,18 +1,20 @@
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { CreditCard, Search, Users } from 'lucide-react';
 import {
   Button,
+  ConfirmDialog,
   Drawer,
   EmptyState,
+  ErrorBanner,
   LoadingSkeleton,
   PageHeader,
   StatusBadge,
 } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError, isAbortError } from '@/services/api';
 import {
   CustomerLoyaltyStatus,
   MembershipItem,
@@ -30,19 +32,42 @@ export default function CustomersPage() {
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
 
   const [selected, setSelected] = useState<MembershipItem | null>(null);
   const [loyaltyStatus, setLoyaltyStatus] =
     useState<CustomerLoyaltyStatus | null>(null);
   const [drawerLoading, setDrawerLoading] = useState(false);
+  const [drawerError, setDrawerError] = useState<string | null>(null);
   const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [pendingStatusAction, setPendingStatusAction] =
+    useState<MembershipStatus | null>(null);
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const canManage =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
 
   const fetchMembers = useCallback(async () => {
-    if (!activeCafe) return;
+    if (!activeCafe) {
+      setMembers([]);
+      setTotal(0);
+      setSelected(null);
+      setPageError(null);
+      setLoading(false);
+      return;
+    }
+
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const seq = ++requestSeqRef.current;
+
     setLoading(true);
+    setPageError(null);
+    setMembers([]);
+    setSelected(null);
+
     try {
       const params = new URLSearchParams({
         page: String(page),
@@ -53,23 +78,34 @@ export default function CustomersPage() {
 
       const res = await apiRequest<PaginatedResponse<MembershipItem>>(
         `/memberships/cafe/${activeCafe.id}?${params.toString()}`,
+        { signal: controller.signal },
       );
+      if (seq !== requestSeqRef.current) return;
       setMembers(res.data);
       setTotal(res.meta.total);
-    } catch {
+    } catch (err) {
+      if (isAbortError(err) || seq !== requestSeqRef.current) return;
       setMembers([]);
+      setTotal(0);
+      setPageError(formatApiError(err, t));
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [activeCafe, page, search, statusFilter]);
+  }, [activeCafe, page, search, statusFilter, t]);
 
   useEffect(() => {
     fetchMembers();
+    return () => {
+      abortRef.current?.abort();
+    };
   }, [fetchMembers]);
 
   const openCustomerDrawer = async (m: MembershipItem) => {
     setSelected(m);
     setLoyaltyStatus(null);
+    setDrawerError(null);
     if (!activeCafe) return;
     setDrawerLoading(true);
     try {
@@ -77,8 +113,9 @@ export default function CustomersPage() {
         `/loyalty/customers/${m.customerId}/cafe/${activeCafe.id}`,
       );
       setLoyaltyStatus(status);
-    } catch {
+    } catch (err) {
       setLoyaltyStatus(null);
+      setDrawerError(formatApiError(err, t));
     } finally {
       setDrawerLoading(false);
     }
@@ -87,13 +124,18 @@ export default function CustomersPage() {
   const handleStatusChange = async (newStatus: MembershipStatus) => {
     if (!selected) return;
     setUpdatingStatus(true);
+    setDrawerError(null);
     try {
       const updated = await apiRequest<MembershipItem>(
         `/memberships/${selected.id}/status`,
         { method: 'PATCH', body: { status: newStatus } },
       );
       setSelected({ ...selected, status: updated.status });
+      setPendingStatusAction(null);
       await fetchMembers();
+    } catch (err) {
+      setPendingStatusAction(null);
+      setDrawerError(formatApiError(err, t));
     } finally {
       setUpdatingStatus(false);
     }
@@ -141,6 +183,14 @@ export default function CustomersPage() {
           <option value="DEACTIVATED">DEACTIVATED</option>
         </select>
       </div>
+
+      {pageError && (
+        <ErrorBanner
+          message={pageError}
+          onRetry={fetchMembers}
+          retryLabel={t('إعادة المحاولة', 'Retry')}
+        />
+      )}
 
       {loading ? (
         <LoadingSkeleton rows={5} />
@@ -262,6 +312,10 @@ export default function CustomersPage() {
               )
             )}
 
+            {drawerError && (
+              <ErrorBanner message={drawerError} />
+            )}
+
             {canManage && (
               <div className="border-t border-[var(--border)] pt-4">
                 <p className="mb-2.5 text-xs font-semibold text-[var(--text-secondary)]">
@@ -277,14 +331,24 @@ export default function CustomersPage() {
                       {t('تفعيل العضوية', 'Activate')}
                     </Button>
                   )}
-                  {selected.status === 'ACTIVE' && (
+                  {selected.status !== 'SUSPENDED' && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={updatingStatus}
+                      onClick={() => setPendingStatusAction('SUSPENDED')}
+                    >
+                      {t('إيقاف مؤقت', 'Suspend')}
+                    </Button>
+                  )}
+                  {selected.status !== 'DEACTIVATED' && (
                     <Button
                       size="sm"
                       variant="danger"
                       loading={updatingStatus}
-                      onClick={() => handleStatusChange('SUSPENDED')}
+                      onClick={() => setPendingStatusAction('DEACTIVATED')}
                     >
-                      {t('إيقاف مؤقت', 'Suspend')}
+                      {t('تعطيل العضوية', 'Deactivate')}
                     </Button>
                   )}
                 </div>
@@ -293,6 +357,37 @@ export default function CustomersPage() {
           </div>
         )}
       </Drawer>
+
+      <ConfirmDialog
+        open={Boolean(pendingStatusAction)}
+        onClose={() => setPendingStatusAction(null)}
+        onConfirm={() => {
+          if (pendingStatusAction) handleStatusChange(pendingStatusAction);
+        }}
+        loading={updatingStatus}
+        title={
+          pendingStatusAction === 'DEACTIVATED'
+            ? t('تأكيد تعطيل العضوية', 'Confirm Membership Deactivation')
+            : t('تأكيد إيقاف العضوية مؤقتاً', 'Confirm Membership Suspension')
+        }
+        description={
+          pendingStatusAction === 'DEACTIVATED'
+            ? t(
+                'سيتم تعطيل عضوية العميل في هذا الكافيه ولن يتمكن من كسب أو استبدال المكافآت حتى إعادة التفعيل. هل تريد المتابعة؟',
+                'This will deactivate the customer membership in this cafe and block earning/redeeming until reactivated. Continue?',
+              )
+            : t(
+                'سيتم إيقاف عضوية العميل مؤقتاً. هل تريد المتابعة؟',
+                'This will temporarily suspend the customer membership. Continue?',
+              )
+        }
+        confirmLabel={
+          pendingStatusAction === 'DEACTIVATED'
+            ? t('نعم، تعطيل العضوية', 'Confirm Deactivate')
+            : t('نعم، إيقاف مؤقت', 'Confirm Suspend')
+        }
+        cancelLabel={t('إلغاء', 'Cancel')}
+      />
     </div>
   );
 }
