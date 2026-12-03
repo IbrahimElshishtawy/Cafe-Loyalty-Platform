@@ -109,26 +109,44 @@ export class VisitsController {
   @UseGuards(TenantIsolationGuard, RolesGuard)
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
-  @ApiOperation({ summary: 'List cafe visits (strictly tenant-isolated)' })
+  @ApiOperation({ summary: 'List cafe visits (strictly tenant & cafe/branch-isolated)' })
   listCafeVisits(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: ListVisitsQueryDto,
+    @Req() req: any,
   ) {
-    return this.visitsService.listCafeVisits(tenantId, cafeId, query);
+    return this.visitsService.listCafeVisits(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 
   @Get('stats/cafe/:cafeId')
   @UseGuards(TenantIsolationGuard, RolesGuard)
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
-  @ApiOperation({ summary: 'Get cafe visit statistics (tenant-isolated)' })
+  @ApiOperation({ summary: 'Get cafe visit statistics (tenant & cafe/branch-isolated)' })
   getCafeStats(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: CafeVisitStatsQueryDto,
+    @Req() req: any,
   ) {
-    return this.visitsService.getCafeVisitStatistics(tenantId, cafeId, query);
+    return this.visitsService.getCafeVisitStatistics(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 
   @Get('stats/platform')

@@ -560,20 +560,33 @@ export class PurchasesService {
           );
         }
 
-        const updated = await tx.purchase.updateMany({
-          where: {
-            id: purchase.id,
-            tenantId,
-            status: PurchaseStatus.COMPLETED,
-          },
-          data: {
-            status: PurchaseStatus.REFUNDED,
-            refundedAt: now,
-            refundedById: actor.id,
-            refundReason: dto.reason?.trim() ?? null,
-            refundIdempotencyKey: dto.idempotencyKey ?? null,
-          },
-        });
+        let updated: Prisma.BatchPayload;
+        try {
+          updated = await tx.purchase.updateMany({
+            where: {
+              id: purchase.id,
+              tenantId,
+              status: PurchaseStatus.COMPLETED,
+            },
+            data: {
+              status: PurchaseStatus.REFUNDED,
+              refundedAt: now,
+              refundedById: actor.id,
+              refundReason: dto.reason?.trim() ?? null,
+              refundIdempotencyKey: dto.idempotencyKey ?? null,
+            },
+          });
+        } catch (error) {
+          if (
+            error instanceof Prisma.PrismaClientKnownRequestError &&
+            error.code === 'P2002'
+          ) {
+            throw new ConflictException(
+              'Refund idempotency key already used for another purchase in this cafe',
+            );
+          }
+          throw error;
+        }
 
         if (updated.count !== 1) {
           throw new ConflictException('Purchase has already been refunded');
@@ -598,15 +611,32 @@ export class PurchasesService {
             },
           });
           if (account) {
-            await this.expirationService.settleExpiredBuckets(tx, account, now);
-            await this.expirationService.zeroPurchaseBucket(tx, purchase.id);
+            const settledBalance =
+              await this.expirationService.settleExpiredBuckets(
+                tx,
+                account,
+                now,
+              );
+            const reversal =
+              await this.expirationService.reversePurchasePointsFromBuckets(
+                tx,
+                account.id,
+                purchase.id,
+                purchase.pointsEarned,
+                now,
+              );
 
-            const nextAccount = await tx.loyaltyAccount.update({
-              where: { id: account.id },
-              data: {
-                pointsBalance: { decrement: purchase.pointsEarned },
-              },
-            });
+            const nextBalance =
+              reversal.reversiblePoints > 0
+                ? (
+                    await tx.loyaltyAccount.update({
+                      where: { id: account.id },
+                      data: {
+                        pointsBalance: { decrement: reversal.reversiblePoints },
+                      },
+                    })
+                  ).pointsBalance
+                : settledBalance;
 
             await tx.loyaltyTransaction.create({
               data: {
@@ -616,11 +646,20 @@ export class PurchasesService {
                 loyaltyAccountId: account.id,
                 purchaseId: purchase.id,
                 transactionType: LoyaltyTransactionType.REFUND,
-                points: -purchase.pointsEarned,
-                balanceAfter: nextAccount.pointsBalance,
-                description: `Points reversed due to purchase refund${dto.reason ? `: ${dto.reason}` : ''}`,
+                points: -reversal.reversiblePoints,
+                balanceAfter: nextBalance,
+                description:
+                  reversal.reversiblePoints > 0
+                    ? `Points reversed due to purchase refund${dto.reason ? `: ${dto.reason}` : ''}`
+                    : `Purchase refunded (earned points had already expired; no balance deduction)${dto.reason ? `: ${dto.reason}` : ''}`,
                 metadata: {
-                  negativeBalanceRecoveryApplied: nextAccount.pointsBalance < 0,
+                  originalPointsEarned: purchase.pointsEarned,
+                  reversiblePoints: reversal.reversiblePoints,
+                  alreadyExpiredPoints: reversal.alreadyExpiredPoints,
+                  fromOwnBucket: reversal.fromOwnBucket,
+                  offsetFromOtherBuckets: reversal.offsetFromOtherBuckets,
+                  offsetBuckets: reversal.offsetBuckets,
+                  negativeBalanceRecoveryApplied: nextBalance < 0,
                 },
               },
             });
@@ -844,13 +883,13 @@ export class PurchasesService {
     }
 
     if (headerTenantId && headerTenantId === purchase.tenantId) {
-      const staff = await this.prisma.tenantMember.findUnique({
-        where: {
-          tenantId_userId: { tenantId: purchase.tenantId, userId: actor.id },
-        },
-      });
-      if (staff && staff.status === TenantMemberStatus.ACTIVE) {
-        if (staff.role === TenantRole.OWNER) {
+      // AUD-007: Verify active tenant AND active staff membership
+      const staff = await this.staffAuth.resolveActiveStaffForTenant(
+        actor,
+        purchase.tenantId,
+      );
+      if (staff) {
+        if (staff.role === 'SUPER_ADMIN' || staff.role === TenantRole.OWNER) {
           return purchase;
         }
         if (staff.role === TenantRole.CASHIER) {

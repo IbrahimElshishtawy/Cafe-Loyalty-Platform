@@ -58,7 +58,7 @@ export class QrController {
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
   @ApiHeader({ name: 'X-Tenant-Id', required: true })
   @ApiOperation({
-    summary: 'Get (or lazily issue) a branch static QR code',
+    summary: 'Get active branch static QR code (strictly read-only; returns 404 if missing or revoked)',
   })
   getBranchQr(
     @TenantId() tenantId: string,
@@ -66,7 +66,7 @@ export class QrController {
     @CurrentUser() user: AuthenticatedUser,
     @Req() req: any,
   ) {
-    return this.qrService.getOrCreateBranchQr(
+    return this.qrService.getBranchQr(
       tenantId,
       branchId,
       user,

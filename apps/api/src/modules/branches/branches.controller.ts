@@ -38,25 +38,42 @@ export class BranchesController {
 
   @Post('cafes/:cafeId/branches')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
-  @ApiOperation({ summary: 'Create a new branch under a cafe' })
+  @ApiOperation({ summary: 'Create a new branch under a cafe (OWNER or tenant-wide MANAGER)' })
   create(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Body() dto: CreateBranchDto,
+    @Req() req: any,
   ) {
-    return this.branchesService.create(tenantId, user.id, cafeId, dto);
+    return this.branchesService.create(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      dto,
+    );
   }
 
   @Get('cafes/:cafeId/branches')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
-  @ApiOperation({ summary: 'List branches for a cafe (tenant-isolated)' })
+  @ApiOperation({ summary: 'List branches for a cafe (tenant & cafe-isolated)' })
   findAllByCafe(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Query() query: PaginationQueryDto,
+    @Req() req: any,
   ) {
-    return this.branchesService.findAllByCafe(tenantId, cafeId, query);
+    return this.branchesService.findAllByCafe(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      query,
+    );
   }
 
   @Patch('branches/:branchId')

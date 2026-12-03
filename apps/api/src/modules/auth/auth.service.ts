@@ -6,9 +6,10 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
-import { UserStatus } from '@prisma/client';
+import { Prisma, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { createHash, randomBytes } from 'crypto';
+import { runWithTxRetry } from '../../common/services/staff-authorization.service';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { LoginDto } from './dto/login.dto';
@@ -168,48 +169,89 @@ export class AuthService {
     }
 
     const tokenHash = this.hashToken(dto.refreshToken);
-    const storedToken = await this.prisma.refreshToken.findUnique({
-      where: { tokenHash },
-      include: { user: true },
-    });
+    const now = new Date();
 
-    if (!storedToken) {
-      throw new UnauthorizedException('Refresh token not recognized');
-    }
+    const outcome = await runWithTxRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        const storedToken = await tx.refreshToken.findUnique({
+          where: { tokenHash },
+          include: { user: true },
+        });
 
-    if (storedToken.revokedAt) {
-      // Reuse detection: revoke all sessions for this user
+        if (!storedToken) {
+          throw new UnauthorizedException('Refresh token not recognized');
+        }
+
+        if (storedToken.revokedAt) {
+          return {
+            status: 'REUSE_DETECTED' as const,
+            userId: storedToken.userId,
+          };
+        }
+
+        if (storedToken.expiresAt < now) {
+          throw new UnauthorizedException('Refresh token expired');
+        }
+
+        if (
+          storedToken.user.deletedAt !== null ||
+          storedToken.user.status !== UserStatus.ACTIVE
+        ) {
+          throw new UnauthorizedException('Account is inactive');
+        }
+
+        // Atomic single-use consumption: only one concurrent caller can claim revokedAt: null
+        const consumed = await tx.refreshToken.updateMany({
+          where: {
+            id: storedToken.id,
+            revokedAt: null,
+          },
+          data: {
+            revokedAt: now,
+          },
+        });
+
+        if (consumed.count !== 1) {
+          return {
+            status: 'REUSE_DETECTED' as const,
+            userId: storedToken.userId,
+          };
+        }
+
+        const tokens = await this.issueTokenPair(
+          storedToken.user.id,
+          storedToken.user.platformRole,
+          storedToken.deviceInfo ?? undefined,
+          ipAddress,
+          tx,
+        );
+
+        return {
+          status: 'ROTATED' as const,
+          tokens,
+        };
+      }),
+    );
+
+    if (outcome.status === 'REUSE_DETECTED') {
+      // Reuse detection persisted outside the rolled-back/read-only path: revoke all user sessions
       await this.prisma.refreshToken.updateMany({
-        where: { userId: storedToken.userId, revokedAt: null },
+        where: { userId: outcome.userId, revokedAt: null },
         data: { revokedAt: new Date() },
+      });
+      await this.auditService.log({
+        actorId: outcome.userId,
+        action: 'AUTH_REFRESH_REUSE_DETECTED',
+        entityType: 'User',
+        entityId: outcome.userId,
+        ipAddress,
       });
       throw new UnauthorizedException(
         'Refresh token reuse detected. All sessions have been revoked.',
       );
     }
 
-    if (storedToken.expiresAt < new Date()) {
-      throw new UnauthorizedException('Refresh token expired');
-    }
-
-    if (storedToken.user.status !== UserStatus.ACTIVE) {
-      throw new UnauthorizedException('Account is inactive');
-    }
-
-    // Rotate refresh token
-    await this.prisma.refreshToken.update({
-      where: { id: storedToken.id },
-      data: { revokedAt: new Date() },
-    });
-
-    const tokens = await this.issueTokenPair(
-      storedToken.user.id,
-      storedToken.user.platformRole,
-      storedToken.deviceInfo ?? undefined,
-      ipAddress,
-    );
-
-    return tokens;
+    return outcome.tokens;
   }
 
   async logout(userId: string, dto: LogoutDto, ipAddress?: string) {
@@ -274,6 +316,7 @@ export class AuthService {
     platformRole: string,
     deviceInfo?: string,
     ipAddress?: string,
+    tx?: Prisma.TransactionClient,
   ) {
     const accessSecret =
       this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
@@ -304,7 +347,8 @@ export class AuthService {
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TOKEN_TTL_DAYS);
 
-    await this.prisma.refreshToken.create({
+    const db = tx ?? this.prisma;
+    await db.refreshToken.create({
       data: {
         userId,
         tokenHash: this.hashToken(refreshToken),

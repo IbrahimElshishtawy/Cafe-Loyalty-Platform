@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -48,30 +49,57 @@ export class CafesController {
 
   @Get()
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
-  @ApiOperation({ summary: 'List cafes belonging to the active tenant' })
-  findAll(@TenantId() tenantId: string, @Query() query: PaginationQueryDto) {
-    return this.cafesService.findAll(tenantId, query);
+  @ApiOperation({ summary: 'List cafes belonging to the active tenant (scoped to authorized cafe)' })
+  findAll(
+    @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: PaginationQueryDto,
+    @Req() req: any,
+  ) {
+    return this.cafesService.findAll(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      query,
+    );
   }
 
   @Get(':cafeId')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER, TenantRole.CASHIER)
-  @ApiOperation({ summary: 'Get cafe details by ID (tenant-isolated)' })
+  @ApiOperation({ summary: 'Get cafe details by ID (tenant & cafe-isolated)' })
   findOne(
     @TenantId() tenantId: string,
+    @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
+    @Req() req: any,
   ) {
-    return this.cafesService.findOne(tenantId, cafeId);
+    return this.cafesService.findOne(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+    );
   }
 
   @Patch(':cafeId')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
-  @ApiOperation({ summary: 'Update cafe details' })
+  @ApiOperation({ summary: 'Update cafe details (OWNER or tenant-wide MANAGER only)' })
   update(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
     @Param('cafeId', ParseUUIDPipe) cafeId: string,
     @Body() dto: UpdateCafeDto,
+    @Req() req: any,
   ) {
-    return this.cafesService.update(tenantId, user.id, cafeId, dto);
+    return this.cafesService.update(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      cafeId,
+      dto,
+    );
   }
 }

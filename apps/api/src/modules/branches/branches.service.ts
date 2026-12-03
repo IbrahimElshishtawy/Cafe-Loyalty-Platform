@@ -10,8 +10,12 @@ import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
-import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
+import {
+  StaffAuthorizationService,
+  runWithTxRetry,
+} from '../../common/services/staff-authorization.service';
 import { AuditService } from '../audit/audit.service';
+import { QrService } from '../qr/qr.service';
 import { CreateBranchDto, UpdateBranchDto } from './dto/branch.dto';
 
 @Injectable()
@@ -19,56 +23,81 @@ export class BranchesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly staffAuth: StaffAuthorizationService,
+    private readonly qrService: QrService,
     private readonly auditService: AuditService,
   ) {}
 
   async create(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     dto: CreateBranchDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      include: {
-        tenant: { include: { subscriptionPlan: true } },
-      },
-    });
+    // AUD-004: Branch-assigned managers cannot create branches (especially in other cafes)
+    this.staffAuth.assertTenantWideManagement(
+      actor,
+      staffRole,
+      staffBranchId,
+      'create branches',
+    );
 
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found');
-    }
+    const branch = await runWithTxRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        // Serialize branch creation per tenant to enforce subscriptionPlan.maxBranches atomically
+        await tx.$queryRaw`
+          SELECT "id" FROM "tenants" WHERE "id" = ${tenantId}::uuid FOR UPDATE
+        `;
 
-    const maxBranches = cafe.tenant.subscriptionPlan?.maxBranches ?? 1;
-    const currentCount = await this.prisma.branch.count({
-      where: { tenantId, deletedAt: null },
-    });
+        const cafe = await tx.cafe.findFirst({
+          where: { id: cafeId, tenantId, deletedAt: null },
+          include: {
+            tenant: { include: { subscriptionPlan: true } },
+          },
+        });
 
-    if (currentCount >= maxBranches) {
-      throw new ForbiddenException(
-        `Subscription plan limit reached (max ${maxBranches} branches). Upgrade your plan to add more branches.`,
-      );
-    }
+        if (!cafe) {
+          throw new NotFoundException('Cafe not found');
+        }
 
-    const branch = await this.prisma.branch.create({
-      data: {
-        tenantId,
-        cafeId: cafe.id,
-        name: dto.name.trim(),
-        address: dto.address?.trim() ?? null,
-        latitude: dto.latitude ?? null,
-        longitude: dto.longitude ?? null,
-        geofenceRadius: dto.geofenceRadius ?? 200,
-      },
-    });
+        const maxBranches = cafe.tenant.subscriptionPlan?.maxBranches ?? 1;
+        const currentCount = await tx.branch.count({
+          where: { tenantId, deletedAt: null },
+        });
+
+        if (currentCount >= maxBranches) {
+          throw new ForbiddenException(
+            `Subscription plan limit reached (max ${maxBranches} branches). Upgrade your plan to add more branches.`,
+          );
+        }
+
+        const created = await tx.branch.create({
+          data: {
+            tenantId,
+            cafeId: cafe.id,
+            name: dto.name.trim(),
+            address: dto.address?.trim() ?? null,
+            latitude: dto.latitude ?? null,
+            longitude: dto.longitude ?? null,
+            geofenceRadius: dto.geofenceRadius ?? 200,
+          },
+        });
+
+        // Issue initial static QR atomically during authorized branch creation (AUD-005)
+        await this.qrService.issueInitialBranchQrInTx(tx, tenantId, created.id);
+
+        return created;
+      }),
+    );
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: 'BRANCH_CREATED',
       entityType: 'Branch',
       entityId: branch.id,
-      metadata: { cafeId: cafe.id, name: branch.name },
+      metadata: { cafeId: branch.cafeId, name: branch.name },
     });
 
     return branch;
@@ -76,19 +105,28 @@ export class BranchesService {
 
   async findAllByCafe(
     tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     query: PaginationQueryDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
 
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found');
-    }
-
-    const where = { tenantId, cafeId, deletedAt: null };
+    const where = {
+      tenantId,
+      cafeId,
+      deletedAt: null,
+      ...(staffRole === TenantRole.CASHIER && staffBranchId
+        ? { id: staffBranchId }
+        : {}),
+    };
     const [items, total] = await Promise.all([
       this.prisma.branch.findMany({
         where,

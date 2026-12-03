@@ -150,12 +150,26 @@ describe('Phase 3 Remediation — Security, Concurrency, Expiration & Same-Tenan
       .send({ identifier: cashier2Email, role: 'CASHIER', branchId: branch2Id })
       .expect(201);
 
+    // AUD-002: API now rejects creating a CASHIER without branchId (400); seed legacy DB row to keep defense-in-depth 403 assertions active
     await request(app.getHttpServer())
       .post(`/api/v1/tenants/${tenantId}/members`)
       .set('Authorization', `Bearer ${ownerToken}`)
       .set('X-Tenant-Id', tenantId)
       .send({ identifier: cashierNoBranchEmail, role: 'CASHIER' })
-      .expect(201);
+      .expect(400);
+
+    const cashierNoBranchUser = await prisma.user.findUniqueOrThrow({
+      where: { email: cashierNoBranchEmail.toLowerCase() },
+      select: { id: true },
+    });
+    await prisma.tenantMember.create({
+      data: {
+        tenantId,
+        userId: cashierNoBranchUser.id,
+        role: 'CASHIER',
+        branchId: null,
+      },
+    });
 
     // Configure Cafe 1 (POINTS_BASED with expiry & redemption policies) and Cafe 2 (VISITS_BASED CONTINUOUS)
     program1Id = (

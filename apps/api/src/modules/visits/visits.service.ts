@@ -19,6 +19,7 @@ import {
 } from '@prisma/client';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { buildPaginatedResult } from '../../common/dto/pagination.dto';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { QrService } from '../qr/qr.service';
@@ -52,6 +53,7 @@ export class VisitsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly configService: ConfigService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly qrService: QrService,
     private readonly auditService: AuditService,
   ) {
@@ -208,30 +210,15 @@ export class VisitsService {
     staffBranchId: string | null | undefined,
     dto: ConfirmVisitDto,
   ) {
-    // 1. Validate branch belongs to tenant and is active
-    const branch = await this.prisma.branch.findFirst({
-      where: { id: dto.branchId, tenantId, deletedAt: null },
-      select: { id: true, cafeId: true, status: true },
-    });
-
-    if (!branch) {
-      throw new NotFoundException('Branch not found in this tenant');
-    }
-    if (branch.status !== BranchStatus.ACTIVE) {
-      throw new ForbiddenException('Branch is currently inactive');
-    }
-
-    // 2. Enforce cashier branch authorization
-    if (
-      cashier.platformRole !== PlatformRole.SUPER_ADMIN &&
-      staffRole === TenantRole.CASHIER &&
-      staffBranchId &&
-      staffBranchId !== branch.id
-    ) {
-      throw new ForbiddenException(
-        'Cashier is not authorized to confirm visits for this branch',
-      );
-    }
+    // 1 & 2. Enforce tenant, active branch/cafe, and strict staff branch scope (AUD-006)
+    const branch = await this.staffAuth.assertBranchAccess(
+      cashier,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      dto.branchId,
+      { requireActive: true },
+    );
 
     // 3. Resolve customer static QR
     const customer = await this.qrService.resolveCustomerByQrOrThrow(
@@ -356,16 +343,25 @@ export class VisitsService {
     let isAuthorizedStaff = actor.platformRole === PlatformRole.SUPER_ADMIN;
 
     if (!isOwnerCustomer && !isAuthorizedStaff && headerTenantId === visit.tenantId) {
-      const staff = await this.prisma.tenantMember.findUnique({
-        where: {
-          tenantId_userId: { tenantId: visit.tenantId, userId: actor.id },
-        },
-      });
+      // AUD-006 & AUD-007: Verify active tenant, active staff membership, role, and branch scope
+      const staff = await this.staffAuth.resolveActiveStaffForTenant(
+        actor,
+        visit.tenantId,
+      );
       if (
         staff &&
-        staff.status === TenantMemberStatus.ACTIVE &&
-        (staff.role === TenantRole.OWNER || staff.role === TenantRole.MANAGER)
+        (staff.role === 'SUPER_ADMIN' ||
+          staff.role === TenantRole.OWNER ||
+          staff.role === TenantRole.MANAGER)
       ) {
+        await this.staffAuth.assertBranchAccess(
+          actor,
+          visit.tenantId,
+          staff.role,
+          staff.branchId,
+          visit.branchId,
+          { requireActive: false },
+        );
         isAuthorizedStaff = true;
       }
     }
@@ -506,22 +502,31 @@ export class VisitsService {
 
   async listCafeVisits(
     tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     query: ListVisitsQueryDto,
   ) {
-    const cafe = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, tenantId, deletedAt: null },
-      select: { id: true },
-    });
-    if (!cafe) {
-      throw new NotFoundException('Cafe not found');
-    }
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
+
+    const effectiveBranchId =
+      staffRole === TenantRole.CASHIER ||
+      (staffRole === TenantRole.MANAGER && staffBranchId)
+        ? staffBranchId!
+        : query.branchId;
 
     const where: Prisma.CustomerVisitWhereInput = {
       tenantId,
       cafeId,
       ...(query.status ? { status: query.status } : {}),
-      ...(query.branchId ? { branchId: query.branchId } : {}),
+      ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}),
       ...(query.from || query.to
         ? {
             initiatedAt: {
@@ -552,14 +557,33 @@ export class VisitsService {
 
   async getCafeVisitStatistics(
     tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     query: CafeVisitStatsQueryDto,
   ) {
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
+
+    const scopedBranchId =
+      staffRole === TenantRole.MANAGER && staffBranchId
+        ? staffBranchId
+        : undefined;
+
     const cafe = await this.prisma.cafe.findFirst({
       where: { id: cafeId, tenantId, deletedAt: null },
       include: {
         branches: {
-          where: { deletedAt: null },
+          where: {
+            deletedAt: null,
+            ...(scopedBranchId ? { id: scopedBranchId } : {}),
+          },
           select: { id: true, name: true },
         },
       },
@@ -568,6 +592,12 @@ export class VisitsService {
     if (!cafe) {
       throw new NotFoundException('Cafe not found');
     }
+
+    const visitScope = {
+      tenantId,
+      cafeId,
+      ...(scopedBranchId ? { branchId: scopedBranchId } : {}),
+    };
 
     const now = new Date();
     const startOfDay = new Date(now);
@@ -591,57 +621,58 @@ export class VisitsService {
       cafeMembers,
       recentlyActiveGroups,
     ] = await Promise.all([
-      this.prisma.customerVisit.count({ where: { tenantId, cafeId } }),
+      this.prisma.customerVisit.count({ where: visitScope }),
       this.prisma.customerVisit.count({
-        where: { tenantId, cafeId, status: VisitStatus.CONFIRMED },
+        where: { ...visitScope, status: VisitStatus.CONFIRMED },
       }),
       this.prisma.customerVisit.groupBy({
         by: ['customerId'],
-        where: { tenantId, cafeId, status: VisitStatus.CONFIRMED },
+        where: { ...visitScope, status: VisitStatus.CONFIRMED },
       }),
       this.prisma.customerVisit.groupBy({
         by: ['branchId'],
-        where: { tenantId, cafeId },
+        where: visitScope,
         _count: { _all: true },
       }),
       this.prisma.customerVisit.groupBy({
         by: ['branchId'],
-        where: { tenantId, cafeId, status: VisitStatus.CONFIRMED },
+        where: { ...visitScope, status: VisitStatus.CONFIRMED },
         _count: { _all: true },
       }),
       this.prisma.customerVisit.count({
         where: {
-          tenantId,
-          cafeId,
+          ...visitScope,
           status: VisitStatus.CONFIRMED,
           confirmedAt: { gte: startOfDay },
         },
       }),
       this.prisma.customerVisit.count({
         where: {
-          tenantId,
-          cafeId,
+          ...visitScope,
           status: VisitStatus.CONFIRMED,
           confirmedAt: { gte: startOfWeek },
         },
       }),
       this.prisma.customerVisit.count({
         where: {
-          tenantId,
-          cafeId,
+          ...visitScope,
           status: VisitStatus.CONFIRMED,
           confirmedAt: { gte: startOfMonth },
         },
       }),
       this.prisma.membership.findMany({
-        where: { tenantId, cafeId, status: MembershipStatus.ACTIVE },
+        where: {
+          tenantId,
+          cafeId,
+          status: MembershipStatus.ACTIVE,
+          ...(scopedBranchId ? { branchId: scopedBranchId } : {}),
+        },
         select: { customerId: true },
       }),
       this.prisma.customerVisit.groupBy({
         by: ['customerId'],
         where: {
-          tenantId,
-          cafeId,
+          ...visitScope,
           status: VisitStatus.CONFIRMED,
           confirmedAt: { gte: inactiveCutoff },
         },

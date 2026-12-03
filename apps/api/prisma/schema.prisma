@@ -697,6 +697,7 @@ model LoyaltyPointBucket {
   purchaseId        String?   @map("purchase_id") @db.Uuid
   initialPoints     Int       @map("initial_points")
   remainingPoints   Int       @map("remaining_points")
+  expiredPoints     Int       @default(0) @map("expired_points")
   expiresAt         DateTime? @map("expires_at")
   expiredAt         DateTime? @map("expired_at")
   createdAt         DateTime  @default(now()) @map("created_at")

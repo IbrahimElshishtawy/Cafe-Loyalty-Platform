@@ -71,10 +71,18 @@ export class LoyaltyExpirationService {
     );
     const bucketIds = dueBuckets.map((b) => b.id);
 
-    await tx.loyaltyPointBucket.updateMany({
-      where: { id: { in: bucketIds } },
-      data: { remainingPoints: 0, expiredAt: now },
-    });
+    // Record exact expiredPoints on each bucket so future refunds never double-deduct (AUD-009)
+    for (const bucket of dueBuckets) {
+      const expiredAmt = Number(bucket.remaining_points);
+      await tx.loyaltyPointBucket.update({
+        where: { id: bucket.id },
+        data: {
+          remainingPoints: 0,
+          expiredPoints: { increment: expiredAmt },
+          expiredAt: now,
+        },
+      });
+    }
 
     const deduct =
       account.pointsBalance > 0
@@ -166,16 +174,111 @@ export class LoyaltyExpirationService {
   }
 
   /**
-   * Zeroes remaining points on any bucket created by a refunded purchase
-   * so refunded points can never later expire or be redeemed.
+   * Reverses points earned by a refunded purchase while strictly preserving the ledger invariant:
+   *   SUM(unexpired buckets.remaining_points) === Math.max(0, account.points_balance)
+   *
+   * Rules (AUD-008 & AUD-009):
+   * 1. Points from the purchase bucket that ALREADY expired (expired_points) were already
+   *    deducted via an EXPIRE transaction and are NEVER deducted a second time.
+   * 2. Remaining unspent points on the purchase's own bucket are zeroed first.
+   * 3. If the purchase's points were partially or fully redeemed prior to refund, the
+   *    clawback amount is deterministically offset against remaining unexpired buckets
+   *    (FIFO: earliest expires_at first) so unrelated buckets cannot later expire and
+   *    destroy newly earned points; any remaining shortfall becomes a negative balance
+   *    recovered by future EARN transactions via absorbedDeficit.
    */
-  async zeroPurchaseBucket(
+  async reversePurchasePointsFromBuckets(
     tx: Prisma.TransactionClient,
+    loyaltyAccountId: string,
     purchaseId: string,
-  ): Promise<void> {
-    await tx.loyaltyPointBucket.updateMany({
-      where: { purchaseId, remainingPoints: { gt: 0 } },
-      data: { remainingPoints: 0 },
-    });
+    fallbackPointsEarned: number,
+    now: Date = new Date(),
+  ): Promise<{
+    reversiblePoints: number;
+    alreadyExpiredPoints: number;
+    fromOwnBucket: number;
+    offsetFromOtherBuckets: number;
+    offsetBuckets: Array<{ bucketId: string; offset: number }>;
+    unrecoveredDeficit: number;
+  }> {
+    const purchaseBuckets = await tx.$queryRaw<
+      Array<{
+        id: string;
+        initial_points: number;
+        remaining_points: number;
+        expired_points: number;
+      }>
+    >`
+      SELECT "id", "initial_points", "remaining_points", "expired_points"
+      FROM "loyalty_point_buckets"
+      WHERE "purchase_id" = ${purchaseId}::uuid
+        AND "loyalty_account_id" = ${loyaltyAccountId}::uuid
+      FOR UPDATE
+    `;
+
+    let reversiblePoints = fallbackPointsEarned;
+    let alreadyExpiredPoints = 0;
+    let fromOwnBucket = 0;
+
+    if (purchaseBuckets.length > 0) {
+      reversiblePoints = 0;
+      for (const b of purchaseBuckets) {
+        const init = Number(b.initial_points);
+        const rem = Number(b.remaining_points);
+        const exp = Number(b.expired_points);
+        const bucketReversible = Math.max(0, init - exp);
+        reversiblePoints += bucketReversible;
+        alreadyExpiredPoints += exp;
+
+        const deductOwn = Math.min(rem, bucketReversible);
+        if (deductOwn > 0) {
+          await tx.loyaltyPointBucket.update({
+            where: { id: b.id },
+            data: { remainingPoints: rem - deductOwn },
+          });
+          fromOwnBucket += deductOwn;
+        }
+      }
+    }
+
+    let clawbackRemaining = Math.max(0, reversiblePoints - fromOwnBucket);
+    let offsetFromOtherBuckets = 0;
+    const offsetBuckets: Array<{ bucketId: string; offset: number }> = [];
+
+    if (clawbackRemaining > 0) {
+      const otherBuckets = await tx.$queryRaw<
+        Array<{ id: string; remaining_points: number }>
+      >`
+        SELECT "id", "remaining_points"
+        FROM "loyalty_point_buckets"
+        WHERE "loyalty_account_id" = ${loyaltyAccountId}::uuid
+          AND "remaining_points" > 0
+          AND ("expires_at" IS NULL OR "expires_at" > ${now})
+        ORDER BY "expires_at" ASC NULLS LAST, "created_at" ASC
+        FOR UPDATE
+      `;
+
+      for (const bucket of otherBuckets) {
+        if (clawbackRemaining <= 0) break;
+        const available = Number(bucket.remaining_points);
+        const take = Math.min(available, clawbackRemaining);
+        await tx.loyaltyPointBucket.update({
+          where: { id: bucket.id },
+          data: { remainingPoints: available - take },
+        });
+        offsetBuckets.push({ bucketId: bucket.id, offset: take });
+        offsetFromOtherBuckets += take;
+        clawbackRemaining -= take;
+      }
+    }
+
+    return {
+      reversiblePoints,
+      alreadyExpiredPoints,
+      fromOwnBucket,
+      offsetFromOtherBuckets,
+      offsetBuckets,
+      unrecoveredDeficit: clawbackRemaining,
+    };
   }
 }

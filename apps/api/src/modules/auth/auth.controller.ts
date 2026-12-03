@@ -11,6 +11,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import {
   AuthenticatedUser,
@@ -35,6 +36,12 @@ export class AuthController {
 
   @Public()
   @Post('register')
+  @Throttle({
+    default: {
+      limit: () => Number(process.env.THROTTLE_AUTH_REGISTER_LIMIT || 10),
+      ttl: () => Number(process.env.THROTTLE_AUTH_REGISTER_TTL_MS || 60000),
+    },
+  })
   @ApiOperation({ summary: 'Register a new user using email or phone' })
   async register(
     @Body() dto: RegisterDto,
@@ -49,6 +56,12 @@ export class AuthController {
   @Public()
   @Post('login')
   @HttpCode(HttpStatus.OK)
+  @Throttle({
+    default: {
+      limit: () => Number(process.env.THROTTLE_AUTH_LOGIN_LIMIT || 10),
+      ttl: () => Number(process.env.THROTTLE_AUTH_LOGIN_TTL_MS || 60000),
+    },
+  })
   @ApiOperation({ summary: 'Authenticate with email/phone and password' })
   async login(
     @Body() dto: LoginDto,
@@ -63,6 +76,12 @@ export class AuthController {
   @Public()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
+  @Throttle({
+    default: {
+      limit: () => Number(process.env.THROTTLE_AUTH_REFRESH_LIMIT || 30),
+      ttl: () => Number(process.env.THROTTLE_AUTH_REFRESH_TTL_MS || 60000),
+    },
+  })
   @ApiOperation({ summary: 'Rotate refresh token and issue new token pair' })
   async refresh(
     @Body() dto: RefreshTokenDto,

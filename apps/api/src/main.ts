@@ -1,13 +1,36 @@
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
 
+export function parseTrustProxySetting(
+  raw: string | undefined,
+): boolean | number | string {
+  const value = raw?.trim();
+  if (!value || value.toLowerCase() === 'false' || value === '0') {
+    return false;
+  }
+  if (value.toLowerCase() === 'true') {
+    return 1;
+  }
+  if (/^\d+$/.test(value)) {
+    return Number(value);
+  }
+  return value;
+}
+
 async function bootstrap() {
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const configService = app.get(ConfigService);
+
+  // Explicit, opt-in trusted proxy configuration (never trust arbitrary X-Forwarded-For by default)
+  const trustProxy = parseTrustProxySetting(
+    configService.get<string>('TRUST_PROXY'),
+  );
+  app.set('trust proxy', trustProxy);
 
   app.use(helmet());
   app.enableCors({
@@ -44,4 +67,6 @@ async function bootstrap() {
   console.log(`Swagger docs available at http://localhost:${port}/api/docs`);
 }
 
-bootstrap();
+if (require.main === module) {
+  bootstrap();
+}

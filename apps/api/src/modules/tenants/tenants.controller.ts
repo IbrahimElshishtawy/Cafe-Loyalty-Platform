@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -56,8 +57,14 @@ export class TenantsController {
   listMembers(
     @TenantId() tenantId: string,
     @Query() query: PaginationQueryDto,
+    @Req() req: any,
   ) {
-    return this.tenantsService.listMembers(tenantId, query);
+    return this.tenantsService.listMembers(
+      tenantId,
+      query,
+      req.tenantRole,
+      req.staffBranchId,
+    );
   }
 
   @Post(':tenantId/members')
@@ -69,8 +76,15 @@ export class TenantsController {
     @TenantId() tenantId: string,
     @Body() dto: AddTenantMemberDto,
     @CurrentUser() user: AuthenticatedUser,
+    @Req() req: any,
   ) {
-    return this.tenantsService.addMember(tenantId, dto, user);
+    return this.tenantsService.addMember(
+      tenantId,
+      dto,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+    );
   }
 
   @Patch(':tenantId/members/:memberId')

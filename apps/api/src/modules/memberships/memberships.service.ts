@@ -205,35 +205,19 @@ export class MembershipsService {
     }
 
     if (headerTenantId && headerTenantId === membership.tenantId) {
-      const staff = await this.prisma.tenantMember.findUnique({
-        where: {
-          tenantId_userId: {
-            tenantId: membership.tenantId,
-            userId: actor.id,
-          },
-        },
-      });
-      if (staff && staff.status === TenantMemberStatus.ACTIVE) {
-        if (staff.role === TenantRole.CASHIER && !staff.branchId) {
-          throw new ForbiddenException(
-            'Cashier must be assigned to a branch to access cafe memberships',
-          );
-        }
-        if (staff.branchId) {
-          const staffBranch = await this.prisma.branch.findFirst({
-            where: {
-              id: staff.branchId,
-              tenantId: membership.tenantId,
-              deletedAt: null,
-            },
-            select: { cafeId: true },
-          });
-          if (!staffBranch || staffBranch.cafeId !== membership.cafeId) {
-            throw new ForbiddenException(
-              'You do not have access to this cafe membership',
-            );
-          }
-        }
+      // AUD-007: Verify active tenant AND active staff membership
+      const staff = await this.staffAuth.resolveActiveStaffForTenant(
+        actor,
+        membership.tenantId,
+      );
+      if (staff) {
+        await this.staffAuth.assertCafeAccess(
+          actor,
+          membership.tenantId,
+          staff.role,
+          staff.branchId,
+          membership.cafeId,
+        );
         if (staff.role === TenantRole.CASHIER) {
           return {
             ...membership,

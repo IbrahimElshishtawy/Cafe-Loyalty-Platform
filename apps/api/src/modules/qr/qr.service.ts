@@ -8,7 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import {
   BranchStatus,
   CafeStatus,
-  PlatformRole,
+  Prisma,
   QrTokenType,
   TenantRole,
   TenantStatus,
@@ -27,6 +27,53 @@ import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { ResolveCustomerQrDto } from './dto/qr.dto';
 
+const WEAK_KEY_PATTERNS = [
+  'change-me',
+  'dev-',
+  'example',
+  'placeholder',
+  'default',
+  '12345678',
+  'password',
+];
+
+export function resolveAndValidateQrEncryptionKey(
+  rawKey: string | undefined,
+  nodeEnv: string | undefined,
+): string {
+  const key = rawKey?.trim() ?? '';
+  const isProd = (nodeEnv ?? 'development').toLowerCase() === 'production';
+
+  if (!key) {
+    throw new Error(
+      'QR_ENCRYPTION_KEY environment variable is required and has no fallback.',
+    );
+  }
+
+  if (key.length < 32) {
+    throw new Error(
+      'QR_ENCRYPTION_KEY must be at least 32 characters long.',
+    );
+  }
+
+  const uniqueChars = new Set(key).size;
+  if (isProd) {
+    if (uniqueChars < 12) {
+      throw new Error(
+        'QR_ENCRYPTION_KEY does not meet minimum entropy requirements for production (at least 12 distinct characters).',
+      );
+    }
+    const lower = key.toLowerCase();
+    if (WEAK_KEY_PATTERNS.some((pattern) => lower.includes(pattern))) {
+      throw new Error(
+        'QR_ENCRYPTION_KEY appears to be a weak or placeholder value and is forbidden in production.',
+      );
+    }
+  }
+
+  return key;
+}
+
 @Injectable()
 export class QrService {
   private readonly encryptionKey: string;
@@ -37,9 +84,9 @@ export class QrService {
     private readonly staffAuth: StaffAuthorizationService,
     private readonly auditService: AuditService,
   ) {
-    this.encryptionKey = this.configService.get<string>(
-      'QR_ENCRYPTION_KEY',
-      'dev-cafe-loyalty-qr-encryption-key-2026-32bytes',
+    this.encryptionKey = resolveAndValidateQrEncryptionKey(
+      this.configService.get<string>('QR_ENCRYPTION_KEY'),
+      this.configService.get<string>('NODE_ENV'),
     );
   }
 
@@ -116,7 +163,35 @@ export class QrService {
     };
   }
 
-  async getOrCreateBranchQr(
+  /**
+   * Creates the initial BRANCH_STATIC QR inside an authorized branch-creation transaction.
+   */
+  async issueInitialBranchQrInTx(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    branchId: string,
+  ) {
+    const rawCode = `br_${generateSecureToken(24)}`;
+    const tokenHash = sha256(rawCode);
+    const tokenCiphertext = encryptToken(rawCode, this.encryptionKey);
+
+    return tx.qrToken.create({
+      data: {
+        tenantId,
+        branchId,
+        tokenHash,
+        tokenCiphertext,
+        tokenType: QrTokenType.BRANCH_STATIC,
+        isActive: true,
+      },
+    });
+  }
+
+  /**
+   * Strictly read-only retrieval of the active branch static QR (AUD-005).
+   * Never creates or reissues a QR code; returns 404 if missing or revoked.
+   */
+  async getBranchQr(
     tenantId: string,
     branchId: string,
     actor: AuthenticatedUser,
@@ -141,25 +216,20 @@ export class QrService {
       },
     });
 
-    if (existing && existing.tokenCiphertext) {
-      return {
-        id: existing.id,
-        branchId: branch.id,
-        cafeId: branch.cafeId,
-        tokenType: existing.tokenType,
-        qrCode: decryptToken(existing.tokenCiphertext, this.encryptionKey),
-        createdAt: existing.createdAt,
-      };
+    if (!existing || !existing.tokenCiphertext) {
+      throw new NotFoundException(
+        'No active QR code found for this branch. An owner or manager must issue or reissue one.',
+      );
     }
 
-    return this.reissueBranchQr(
-      tenantId,
-      branch.id,
-      actor,
-      staffRole,
-      staffBranchId,
-      true,
-    );
+    return {
+      id: existing.id,
+      branchId: branch.id,
+      cafeId: branch.cafeId,
+      tokenType: existing.tokenType,
+      qrCode: decryptToken(existing.tokenCiphertext, this.encryptionKey),
+      createdAt: existing.createdAt,
+    };
   }
 
   async reissueBranchQr(

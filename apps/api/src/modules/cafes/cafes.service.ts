@@ -1,9 +1,12 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { TenantRole } from '@prisma/client';
+import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
 import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import { AuditService } from '../audit/audit.service';
 import { CreateCafeDto, UpdateCafeDto } from './dto/cafe.dto';
 
@@ -11,6 +14,7 @@ import { CreateCafeDto, UpdateCafeDto } from './dto/cafe.dto';
 export class CafesService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly auditService: AuditService,
   ) {}
 
@@ -53,8 +57,25 @@ export class CafesService {
     return cafe;
   }
 
-  async findAll(tenantId: string, query: PaginationQueryDto) {
-    const where = { tenantId, deletedAt: null };
+  async findAll(
+    tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+    query: PaginationQueryDto,
+  ) {
+    const authorizedCafeId = await this.staffAuth.resolveAuthorizedCafeId(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+    );
+
+    const where = {
+      tenantId,
+      deletedAt: null,
+      ...(authorizedCafeId ? { id: authorizedCafeId } : {}),
+    };
     const [items, total] = await Promise.all([
       this.prisma.cafe.findMany({
         where,
@@ -72,13 +93,32 @@ export class CafesService {
     return buildPaginatedResult(items, total, query.page, query.limit);
   }
 
-  async findOne(tenantId: string, cafeId: string) {
+  async findOne(
+    tenantId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
+    cafeId: string,
+  ) {
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      cafeId,
+    );
+
     const cafe = await this.prisma.cafe.findFirst({
       where: { id: cafeId, tenantId, deletedAt: null },
       include: {
         loyaltyRule: true,
         branches: {
-          where: { deletedAt: null },
+          where: {
+            deletedAt: null,
+            ...(staffRole === TenantRole.CASHIER && staffBranchId
+              ? { id: staffBranchId }
+              : {}),
+          },
           orderBy: { createdAt: 'asc' },
         },
       },
@@ -93,10 +133,19 @@ export class CafesService {
 
   async update(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     cafeId: string,
     dto: UpdateCafeDto,
   ) {
+    this.staffAuth.assertTenantWideManagement(
+      actor,
+      staffRole,
+      staffBranchId,
+      'update cafe-level settings or status',
+    );
+
     const existing = await this.prisma.cafe.findFirst({
       where: { id: cafeId, tenantId, deletedAt: null },
     });
@@ -120,7 +169,7 @@ export class CafesService {
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: 'CAFE_UPDATED',
       entityType: 'Cafe',
       entityId: updated.id,

@@ -171,12 +171,26 @@ describe('Phase 4.2 Remediation — SEC-01 (QR Branch Auth) & SEC-02 (Membership
       .send({ identifier: cashierB1Email, role: 'CASHIER', branchId: branchA1_1Id })
       .expect(201);
 
+    // AUD-002: API now rejects creating a CASHIER without branchId (400); seed legacy DB row to keep defense-in-depth 403 assertions active
     await request(app.getHttpServer())
       .post(`/api/v1/tenants/${tenantAId}/members`)
       .set('Authorization', `Bearer ${ownerAToken}`)
       .set('X-Tenant-Id', tenantAId)
       .send({ identifier: cashierNullBranchEmail, role: 'CASHIER' })
-      .expect(201);
+      .expect(400);
+
+    const cashierNullBranchUser = await prisma.user.findUniqueOrThrow({
+      where: { email: cashierNullBranchEmail.toLowerCase() },
+      select: { id: true },
+    });
+    await prisma.tenantMember.create({
+      data: {
+        tenantId: tenantAId,
+        userId: cashierNullBranchUser.id,
+        role: 'CASHIER',
+        branchId: null,
+      },
+    });
 
     // Join Customer 1 to Cafe A1 and Customer 2 to Cafe A2
     const m1 = await request(app.getHttpServer())
