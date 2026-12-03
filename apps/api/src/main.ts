@@ -3,8 +3,11 @@ import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import type { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { safeTokenEquals } from './common/utilities/cookie.util';
+import { validateStartupEnvironment } from './config/configuration';
 
 export function parseTrustProxySetting(
   raw: string | undefined,
@@ -22,7 +25,72 @@ export function parseTrustProxySetting(
   return value;
 }
 
+/**
+ * AUD-014: Swagger is disabled by default in production.
+ * In production, exposing Swagger requires BOTH ENABLE_SWAGGER=true AND
+ * non-empty SWAGGER_USER + SWAGGER_PASSWORD credentials for HTTP Basic Auth.
+ */
+export function resolveSwaggerExposure(
+  env: Record<string, string | undefined>,
+): { enabled: boolean; requireAuth: boolean; user?: string; password?: string } {
+  const isProd = (env.NODE_ENV ?? 'development').toLowerCase() === 'production';
+  if (!isProd) {
+    return {
+      enabled: env.ENABLE_SWAGGER?.toLowerCase() !== 'false',
+      requireAuth: false,
+    };
+  }
+
+  const explicitlyEnabled = env.ENABLE_SWAGGER?.toLowerCase() === 'true';
+  const user = env.SWAGGER_USER?.trim();
+  const password = env.SWAGGER_PASSWORD?.trim();
+
+  if (!explicitlyEnabled || !user || !password) {
+    return { enabled: false, requireAuth: true };
+  }
+
+  return { enabled: true, requireAuth: true, user, password };
+}
+
+export function createSwaggerBasicAuthMiddleware(
+  expectedUser: string,
+  expectedPassword: string,
+) {
+  return (req: Request, res: Response, next: NextFunction) => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Basic ')) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Swagger Docs"');
+      res.status(401).json({ statusCode: 401, message: 'Authentication required' });
+      return;
+    }
+
+    const decoded = Buffer.from(authHeader.slice(6), 'base64').toString('utf8');
+    const sep = decoded.indexOf(':');
+    if (sep === -1) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Swagger Docs"');
+      res.status(401).json({ statusCode: 401, message: 'Invalid credentials' });
+      return;
+    }
+
+    const providedUser = decoded.slice(0, sep);
+    const providedPass = decoded.slice(sep + 1);
+
+    if (
+      !safeTokenEquals(providedUser, expectedUser) ||
+      !safeTokenEquals(providedPass, expectedPassword)
+    ) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Swagger Docs"');
+      res.status(401).json({ statusCode: 401, message: 'Invalid credentials' });
+      return;
+    }
+
+    next();
+  };
+}
+
 async function bootstrap() {
+  validateStartupEnvironment(process.env);
+
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   const configService = app.get(ConfigService);
 
@@ -49,22 +117,37 @@ async function bootstrap() {
     }),
   );
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle('Cafe Loyalty Platform API')
-    .setDescription(
-      'Multi-Tenant Cafe Loyalty SaaS REST API (v1) — Auth, Tenants, Cafes, Branches, Memberships, Loyalty & Rewards',
-    )
-    .setVersion('1.0')
-    .addBearerAuth()
-    .build();
+  const swaggerPolicy = resolveSwaggerExposure(process.env);
+  if (swaggerPolicy.enabled) {
+    if (swaggerPolicy.requireAuth && swaggerPolicy.user && swaggerPolicy.password) {
+      app.use(
+        '/api/docs',
+        createSwaggerBasicAuthMiddleware(
+          swaggerPolicy.user,
+          swaggerPolicy.password,
+        ),
+      );
+    }
 
-  const document = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('api/docs', app, document);
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle('Cafe Loyalty Platform API')
+      .setDescription(
+        'Multi-Tenant Cafe Loyalty SaaS REST API (v1) — Auth, Tenants, Cafes, Branches, Memberships, Loyalty & Rewards',
+      )
+      .setVersion('1.0')
+      .addBearerAuth()
+      .build();
+
+    const document = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('api/docs', app, document);
+  }
 
   const port = Number(configService.get('PORT', 3000));
   await app.listen(port);
   console.log(`Cafe Loyalty API listening on http://localhost:${port}/api/v1`);
-  console.log(`Swagger docs available at http://localhost:${port}/api/docs`);
+  if (swaggerPolicy.enabled) {
+    console.log(`Swagger docs available at http://localhost:${port}/api/docs`);
+  }
 }
 
 if (require.main === module) {

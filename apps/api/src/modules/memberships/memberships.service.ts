@@ -98,6 +98,7 @@ export class MembershipsService {
 
     if (
       cafe.status !== CafeStatus.ACTIVE ||
+      cafe.tenant.deletedAt ||
       (cafe.tenant.status !== TenantStatus.ACTIVE &&
         cafe.tenant.status !== TenantStatus.TRIAL)
     ) {

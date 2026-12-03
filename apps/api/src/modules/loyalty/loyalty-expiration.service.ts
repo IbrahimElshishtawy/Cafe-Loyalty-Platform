@@ -1,5 +1,9 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { LoyaltyTransactionType, Prisma } from '@prisma/client';
+import {
+  LoyaltyAllocationType,
+  LoyaltyTransactionType,
+  Prisma,
+} from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
 
 @Injectable()
@@ -34,8 +38,8 @@ export class LoyaltyExpirationService {
 
   /**
    * Synchronously settles all due expired buckets inside an active row-locked transaction.
-   * Appends an immutable EXPIRE transaction to loyalty_transactions and updates pointsBalance
-   * without ever driving a positive balance negative.
+   * Appends an immutable EXPIRE transaction and EXPIRE LoyaltyPointAllocation records
+   * for every mutated bucket. Never silently mutates buckets without a ledger entry.
    */
   async settleExpiredBuckets(
     tx: Prisma.TransactionClient,
@@ -69,36 +73,25 @@ export class LoyaltyExpirationService {
       (sum, b) => sum + Number(b.remaining_points),
       0,
     );
-    const bucketIds = dueBuckets.map((b) => b.id);
-
-    // Record exact expiredPoints on each bucket so future refunds never double-deduct (AUD-009)
-    for (const bucket of dueBuckets) {
-      const expiredAmt = Number(bucket.remaining_points);
-      await tx.loyaltyPointBucket.update({
-        where: { id: bucket.id },
-        data: {
-          remainingPoints: 0,
-          expiredPoints: { increment: expiredAmt },
-          expiredAt: now,
-        },
-      });
-    }
 
     const deduct =
       account.pointsBalance > 0
         ? Math.min(account.pointsBalance, totalExpired)
         : 0;
 
+    // Never silently expire buckets without a corresponding EXPIRE transaction & allocation
     if (deduct <= 0) {
       return account.pointsBalance;
     }
+
+    const bucketIds = dueBuckets.map((b) => b.id);
 
     const updated = await tx.loyaltyAccount.update({
       where: { id: account.id },
       data: { pointsBalance: { decrement: deduct } },
     });
 
-    await tx.loyaltyTransaction.create({
+    const expireTx = await tx.loyaltyTransaction.create({
       data: {
         tenantId: account.tenantId,
         cafeId: account.cafeId,
@@ -115,19 +108,66 @@ export class LoyaltyExpirationService {
       },
     });
 
+    // Mutate each due bucket and write an immutable EXPIRE allocation record
+    let remainingToExpire = deduct;
+    for (const bucket of dueBuckets) {
+      if (remainingToExpire <= 0) break;
+      const available = Number(bucket.remaining_points);
+      const expiredAmt = Math.min(available, remainingToExpire);
+      if (expiredAmt <= 0) continue;
+
+      await tx.loyaltyPointBucket.update({
+        where: { id: bucket.id },
+        data: {
+          remainingPoints: { decrement: expiredAmt },
+          expiredPoints: { increment: expiredAmt },
+          expiredAt: now,
+        },
+      });
+
+      await tx.loyaltyPointAllocation.create({
+        data: {
+          tenantId: account.tenantId,
+          cafeId: account.cafeId,
+          loyaltyAccountId: account.id,
+          bucketId: bucket.id,
+          loyaltyTransactionId: expireTx.id,
+          allocationType: LoyaltyAllocationType.EXPIRE,
+          points: expiredAmt,
+        },
+      });
+
+      remainingToExpire -= expiredAmt;
+    }
+
     return updated.pointsBalance;
   }
 
   /**
    * Consumes unexpired point buckets in strict FIFO order (earliest expires_at first,
-   * non-expiring last, then oldest created_at) inside an active row-locked transaction.
+   * non-expiring last, then oldest created_at) inside an active row-locked transaction,
+   * updating redeemedPoints and recording immutable REDEEM allocations.
    */
   async consumeBucketsFifo(
     tx: Prisma.TransactionClient,
-    loyaltyAccountId: string,
-    pointsToConsume: number,
-    now: Date = new Date(),
+    params: {
+      tenantId: string;
+      cafeId: string;
+      loyaltyAccountId: string;
+      loyaltyTransactionId: string;
+      pointsToConsume: number;
+      now?: Date;
+    },
   ): Promise<Array<{ bucketId: string; consumed: number }>> {
+    const {
+      tenantId,
+      cafeId,
+      loyaltyAccountId,
+      loyaltyTransactionId,
+      pointsToConsume,
+    } = params;
+    const now = params.now ?? new Date();
+
     if (pointsToConsume <= 0) {
       return [];
     }
@@ -164,8 +204,24 @@ export class LoyaltyExpirationService {
       const take = Math.min(available, remainingToConsume);
       await tx.loyaltyPointBucket.update({
         where: { id: bucket.id },
-        data: { remainingPoints: available - take },
+        data: {
+          remainingPoints: { decrement: take },
+          redeemedPoints: { increment: take },
+        },
       });
+
+      await tx.loyaltyPointAllocation.create({
+        data: {
+          tenantId,
+          cafeId,
+          loyaltyAccountId,
+          bucketId: bucket.id,
+          loyaltyTransactionId,
+          allocationType: LoyaltyAllocationType.REDEEM,
+          points: take,
+        },
+      });
+
       consumedLog.push({ bucketId: bucket.id, consumed: take });
       remainingToConsume -= take;
     }
@@ -174,18 +230,14 @@ export class LoyaltyExpirationService {
   }
 
   /**
-   * Reverses points earned by a refunded purchase while strictly preserving the ledger invariant:
-   *   SUM(unexpired buckets.remaining_points) === Math.max(0, account.points_balance)
-   *
-   * Rules (AUD-008 & AUD-009):
-   * 1. Points from the purchase bucket that ALREADY expired (expired_points) were already
-   *    deducted via an EXPIRE transaction and are NEVER deducted a second time.
-   * 2. Remaining unspent points on the purchase's own bucket are zeroed first.
-   * 3. If the purchase's points were partially or fully redeemed prior to refund, the
-   *    clawback amount is deterministically offset against remaining unexpired buckets
-   *    (FIFO: earliest expires_at first) so unrelated buckets cannot later expire and
-   *    destroy newly earned points; any remaining shortfall becomes a negative balance
-   *    recovered by future EARN transactions via absorbedDeficit.
+   * Reverses points earned by a refunded purchase while strictly preserving:
+   *   1. Bucket conservation:
+   *      initial_points = remaining + redeemed + expired + refunded + offset + absorbed_deficit
+   *   2. Account balance & deficit invariant:
+   *      SUM(unexpired buckets.remaining_points) === Math.max(0, account.points_balance)
+   *      account.outstanding_deficit === Math.max(0, -account.points_balance)
+   *   3. Every bucket mutation has a 1:1 immutable LoyaltyPointAllocation row
+   *      (REFUND_OWN for the purchase's own bucket, REFUND_OFFSET for cross-bucket clawback).
    */
   async reversePurchasePointsFromBuckets(
     tx: Prisma.TransactionClient,
@@ -197,6 +249,7 @@ export class LoyaltyExpirationService {
     reversiblePoints: number;
     alreadyExpiredPoints: number;
     fromOwnBucket: number;
+    ownBucketDeductions: Array<{ bucketId: string; refunded: number }>;
     offsetFromOtherBuckets: number;
     offsetBuckets: Array<{ bucketId: string; offset: number }>;
     unrecoveredDeficit: number;
@@ -219,6 +272,7 @@ export class LoyaltyExpirationService {
     let reversiblePoints = fallbackPointsEarned;
     let alreadyExpiredPoints = 0;
     let fromOwnBucket = 0;
+    const ownBucketDeductions: Array<{ bucketId: string; refunded: number }> = [];
 
     if (purchaseBuckets.length > 0) {
       reversiblePoints = 0;
@@ -234,8 +288,12 @@ export class LoyaltyExpirationService {
         if (deductOwn > 0) {
           await tx.loyaltyPointBucket.update({
             where: { id: b.id },
-            data: { remainingPoints: rem - deductOwn },
+            data: {
+              remainingPoints: { decrement: deductOwn },
+              refundedPoints: { increment: deductOwn },
+            },
           });
+          ownBucketDeductions.push({ bucketId: b.id, refunded: deductOwn });
           fromOwnBucket += deductOwn;
         }
       }
@@ -264,7 +322,10 @@ export class LoyaltyExpirationService {
         const take = Math.min(available, clawbackRemaining);
         await tx.loyaltyPointBucket.update({
           where: { id: bucket.id },
-          data: { remainingPoints: available - take },
+          data: {
+            remainingPoints: { decrement: take },
+            offsetPoints: { increment: take },
+          },
         });
         offsetBuckets.push({ bucketId: bucket.id, offset: take });
         offsetFromOtherBuckets += take;
@@ -276,6 +337,7 @@ export class LoyaltyExpirationService {
       reversiblePoints,
       alreadyExpiredPoints,
       fromOwnBucket,
+      ownBucketDeductions,
       offsetFromOtherBuckets,
       offsetBuckets,
       unrecoveredDeficit: clawbackRemaining,

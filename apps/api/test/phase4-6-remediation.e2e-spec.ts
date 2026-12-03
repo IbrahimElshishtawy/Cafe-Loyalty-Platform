@@ -48,6 +48,7 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
     );
     await app.init();
     prisma = app.get(PrismaService);
+    await prisma.rateLimitEntry.deleteMany({});
   }, 30000);
 
   afterAll(async () => {
@@ -76,14 +77,19 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
       ]);
 
       const statuses = [r1.status, r2.status].sort();
-      expect(statuses).toEqual([200, 401]);
+      expect(statuses).toEqual([200, 409]);
 
-      // Because reuse detection revokes all active tokens on the losing concurrent replay,
-      // PostgreSQL must NEVER have 2 active refresh tokens (must be <= 1, specifically 0 after reuse revoke)
+      // Winning concurrent refresh must leave exactly 1 active usable token (no parallel chains, no silent invalidation)
       const activeTokens = await prisma.refreshToken.findMany({
         where: { userId: user.userId, revokedAt: null },
       });
-      expect(activeTokens.length).toBe(0);
+      expect(activeTokens.length).toBe(1);
+
+      const winner = r1.status === 200 ? r1 : r2;
+      await request(app.getHttpServer())
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: winner.body.refreshToken })
+        .expect(200);
     });
 
     it('handles 5 concurrent refresh requests atomically without creating parallel chains', async () => {
@@ -98,14 +104,20 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
       );
 
       const okCount = responses.filter((r) => r.status === 200).length;
-      const unauthCount = responses.filter((r) => r.status === 401).length;
+      const conflictCount = responses.filter((r) => r.status === 409).length;
       expect(okCount).toBe(1);
-      expect(unauthCount).toBe(4);
+      expect(conflictCount).toBe(4);
 
       const activeTokens = await prisma.refreshToken.findMany({
         where: { userId: user.userId, revokedAt: null },
       });
-      expect(activeTokens.length).toBe(0);
+      expect(activeTokens.length).toBe(1);
+
+      const winner = responses.find((r) => r.status === 200)!;
+      await request(app.getHttpServer())
+        .post('/api/v1/auth/refresh')
+        .send({ refreshToken: winner.body.refreshToken })
+        .expect(200);
     });
 
     it('normal sequential rotation leaves exactly 1 active token and sequential reuse revokes all sessions', async () => {
@@ -1000,11 +1012,4 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
     });
   });
 });
-function beforeAll(arg0: () => Promise<void>, arg1: number) {
-  throw new Error('Function not implemented.');
-}
-
-function afterAll(arg0: () => Promise<void>) {
-  throw new Error('Function not implemented.');
-}
 

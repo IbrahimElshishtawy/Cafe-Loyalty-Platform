@@ -17,14 +17,25 @@ const STORAGE_CAFE = 'cl_active_cafe_id';
 
 let inMemoryCsrfToken: string | null = null;
 
+/**
+ * AUD-021: Always prefer the live browser `cl_csrf` cookie over stale tab-local memory
+ * so CSRF rotations performed in another tab immediately propagate to all open tabs.
+ */
 function getCsrfToken(): string | null {
-  if (inMemoryCsrfToken) return inMemoryCsrfToken;
-  if (typeof document === 'undefined') return null;
-  const match = document.cookie
-    .split(';')
-    .map((c) => c.trim())
-    .find((c) => c.startsWith('cl_csrf='));
-  return match ? decodeURIComponent(match.slice('cl_csrf='.length)) : null;
+  if (typeof document !== 'undefined') {
+    const match = document.cookie
+      .split(';')
+      .map((c) => c.trim())
+      .find((c) => c.startsWith('cl_csrf='));
+    if (match) {
+      const cookieVal = decodeURIComponent(match.slice('cl_csrf='.length));
+      if (cookieVal) {
+        inMemoryCsrfToken = cookieVal;
+        return cookieVal;
+      }
+    }
+  }
+  return inMemoryCsrfToken;
 }
 
 export function getStoredTokens() {
@@ -110,32 +121,67 @@ export function formatApiError(
 
 let refreshInFlight: Promise<boolean> | null = null;
 
+async function executeRefreshCall(): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    const csrf = getCsrfToken();
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+
+    const res = await fetch(`${API_BASE}/auth/refresh`, {
+      method: 'POST',
+      headers,
+      credentials: 'include',
+      body: JSON.stringify({}),
+    });
+
+    // Another tab rotated the refresh token concurrently; cookies are already updated.
+    if (res.status === 409) {
+      inMemoryCsrfToken = null;
+      return true;
+    }
+
+    if (!res.ok) {
+      clearStoredSession();
+      return false;
+    }
+    const nextCsrf = res.headers.get('X-CSRF-Token');
+    if (nextCsrf) inMemoryCsrfToken = nextCsrf;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * AUD-022: Coordinates refresh across same-origin browser tabs via the Web Locks API
+ * (without storing any tokens in localStorage/sessionStorage) and deduplicates in-tab calls.
+ */
 async function tryRefreshToken(): Promise<boolean> {
   if (refreshInFlight) return refreshInFlight;
 
   refreshInFlight = (async () => {
     try {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      const csrf = getCsrfToken();
-      if (csrf) headers['X-CSRF-Token'] = csrf;
+      const nav =
+        typeof navigator !== 'undefined'
+          ? (navigator as Navigator & {
+              locks?: {
+                request: <R>(
+                  name: string,
+                  cb: () => Promise<R>,
+                ) => Promise<R>;
+              };
+            })
+          : undefined;
 
-      const res = await fetch(`${API_BASE}/auth/refresh`, {
-        method: 'POST',
-        headers,
-        credentials: 'include',
-        body: JSON.stringify({}),
-      });
-      if (!res.ok) {
-        clearStoredSession();
-        return false;
+      if (nav?.locks?.request) {
+        return await nav.locks.request('cl_auth_refresh_lock', () =>
+          executeRefreshCall(),
+        );
       }
-      const nextCsrf = res.headers.get('X-CSRF-Token');
-      if (nextCsrf) inMemoryCsrfToken = nextCsrf;
-      return true;
-    } catch {
-      return false;
+
+      return await executeRefreshCall();
     } finally {
       refreshInFlight = null;
     }

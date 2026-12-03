@@ -76,6 +76,7 @@ export class RewardsService {
       staffRole,
       staffBranchId,
       dto.cafeId,
+      { requireActive: true },
     );
 
     const pointsRequired = dto.pointsRequired ?? 0;
@@ -192,11 +193,11 @@ export class RewardsService {
     rewardId: string,
     dto: UpdateRewardDto,
   ) {
-    const existing = await this.prisma.reward.findFirst({
+    const preCheck = await this.prisma.reward.findFirst({
       where: { id: rewardId, tenantId, deletedAt: null },
-      include: { loyaltyProgram: { select: { type: true } } },
+      select: { id: true, cafeId: true },
     });
-    if (!existing) {
+    if (!preCheck) {
       throw new NotFoundException('Reward not found');
     }
 
@@ -205,61 +206,80 @@ export class RewardsService {
       tenantId,
       staffRole,
       staffBranchId,
-      existing.cafeId,
+      preCheck.cafeId,
+      { requireActive: true },
     );
-
-    const nextPoints =
-      dto.pointsRequired !== undefined
-        ? dto.pointsRequired
-        : existing.pointsRequired;
-    const nextVisits =
-      dto.requiredVisits !== undefined
-        ? dto.requiredVisits
-        : existing.requiredVisits;
-
-    let nextSpendingMinor: bigint | null = existing.requiredSpending
-      ? toMinorUnits(existing.requiredSpending)
-      : null;
-    if (dto.requiredSpending !== undefined) {
-      try {
-        nextSpendingMinor = toMinorUnits(dto.requiredSpending);
-      } catch {
-        throw new BadRequestException('Invalid requiredSpending decimal format');
-      }
-      if (nextSpendingMinor <= 0n) {
-        throw new BadRequestException('requiredSpending must be greater than 0');
-      }
-    }
-
-    this.assertRewardThresholdsValid(nextPoints, nextVisits, nextSpendingMinor);
-
-    if (existing.loyaltyProgram) {
-      this.assertRewardCompatibleWithProgram(
-        existing.loyaltyProgram.type,
-        nextPoints,
-        nextVisits,
-        nextSpendingMinor,
-      );
-    }
-
-    const nextValidFrom =
-      dto.validFrom !== undefined ? new Date(dto.validFrom) : existing.validFrom;
-    const nextValidUntil =
-      dto.validUntil !== undefined
-        ? new Date(dto.validUntil)
-        : existing.validUntil;
-    if (nextValidFrom && nextValidUntil && nextValidFrom > nextValidUntil) {
-      throw new BadRequestException(
-        'validFrom must be earlier than or equal to validUntil',
-      );
-    }
 
     const updated = await runWithTxRetry(() =>
       this.prisma.$transaction(async (tx) => {
-        // Acquire exclusive row lock on reward to serialize against concurrent redemptions (AUD-010)
+        // Acquire exclusive row lock on reward BEFORE reading & validating state (V47-004 / AUD-010)
         await tx.$queryRaw`
-          SELECT "id" FROM "rewards" WHERE "id" = ${existing.id}::uuid AND "tenant_id" = ${tenantId}::uuid FOR UPDATE
+          SELECT "id" FROM "rewards" WHERE "id" = ${preCheck.id}::uuid AND "tenant_id" = ${tenantId}::uuid FOR UPDATE
         `;
+
+        const existing = await tx.reward.findFirst({
+          where: { id: preCheck.id, tenantId, deletedAt: null },
+          include: { loyaltyProgram: { select: { type: true } } },
+        });
+        if (!existing) {
+          throw new NotFoundException('Reward not found');
+        }
+
+        const nextPoints =
+          dto.pointsRequired !== undefined
+            ? dto.pointsRequired
+            : existing.pointsRequired;
+        const nextVisits =
+          dto.requiredVisits !== undefined
+            ? dto.requiredVisits
+            : existing.requiredVisits;
+
+        let nextSpendingMinor: bigint | null = existing.requiredSpending
+          ? toMinorUnits(existing.requiredSpending)
+          : null;
+        if (dto.requiredSpending !== undefined) {
+          try {
+            nextSpendingMinor = toMinorUnits(dto.requiredSpending);
+          } catch {
+            throw new BadRequestException(
+              'Invalid requiredSpending decimal format',
+            );
+          }
+          if (nextSpendingMinor <= 0n) {
+            throw new BadRequestException(
+              'requiredSpending must be greater than 0',
+            );
+          }
+        }
+
+        this.assertRewardThresholdsValid(
+          nextPoints,
+          nextVisits,
+          nextSpendingMinor,
+        );
+
+        if (existing.loyaltyProgram) {
+          this.assertRewardCompatibleWithProgram(
+            existing.loyaltyProgram.type,
+            nextPoints,
+            nextVisits,
+            nextSpendingMinor,
+          );
+        }
+
+        const nextValidFrom =
+          dto.validFrom !== undefined
+            ? new Date(dto.validFrom)
+            : existing.validFrom;
+        const nextValidUntil =
+          dto.validUntil !== undefined
+            ? new Date(dto.validUntil)
+            : existing.validUntil;
+        if (nextValidFrom && nextValidUntil && nextValidFrom > nextValidUntil) {
+          throw new BadRequestException(
+            'validFrom must be earlier than or equal to validUntil',
+          );
+        }
 
         return tx.reward.update({
           where: { id: existing.id },
@@ -333,28 +353,56 @@ export class RewardsService {
     }
 
     const now = new Date();
-    const [rewards, currentPoints] = await Promise.all([
-      this.prisma.reward.findMany({
-        where: {
-          tenantId: membership.tenantId,
-          cafeId,
-          status: RewardStatus.ACTIVE,
-          deletedAt: null,
-          AND: [
-            { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
-            { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
-          ],
-        },
-        orderBy: [{ pointsRequired: 'asc' }, { createdAt: 'desc' }],
-      }),
-      membership.loyaltyAccount
-        ? this.expirationService.getEffectiveAvailablePoints(
-            membership.loyaltyAccount.id,
-            membership.loyaltyAccount.pointsBalance,
-            now,
-          )
-        : Promise.resolve(0),
-    ]);
+    const [rewards, currentPoints, activeCafeProgram, priorRedemptions] =
+      await Promise.all([
+        this.prisma.reward.findMany({
+          where: {
+            tenantId: membership.tenantId,
+            cafeId,
+            status: RewardStatus.ACTIVE,
+            deletedAt: null,
+            AND: [
+              { OR: [{ validFrom: null }, { validFrom: { lte: now } }] },
+              { OR: [{ validUntil: null }, { validUntil: { gte: now } }] },
+            ],
+          },
+          include: {
+            loyaltyProgram: {
+              select: { id: true, status: true, type: true, configuration: true },
+            },
+          },
+          orderBy: [{ pointsRequired: 'asc' }, { createdAt: 'desc' }],
+        }),
+        membership.loyaltyAccount
+          ? this.expirationService.getEffectiveAvailablePoints(
+              membership.loyaltyAccount.id,
+              membership.loyaltyAccount.pointsBalance,
+              now,
+            )
+          : Promise.resolve(0),
+        this.prisma.loyaltyProgram.findFirst({
+          where: {
+            tenantId: membership.tenantId,
+            cafeId,
+            status: LoyaltyProgramStatus.ACTIVE,
+          },
+          select: { id: true, status: true, type: true, configuration: true },
+        }),
+        this.prisma.rewardRedemption.groupBy({
+          by: ['rewardId'],
+          where: {
+            tenantId: membership.tenantId,
+            cafeId,
+            customerId,
+            status: RedemptionStatus.COMPLETED,
+          },
+          _count: { _all: true },
+        }),
+      ]);
+
+    const redemptionCountByReward = new Map<string, number>(
+      priorRedemptions.map((row) => [row.rewardId, row._count._all]),
+    );
 
     const currentVisits =
       membership.loyaltyProgress?.qualifyingVisitsCount ?? 0;
@@ -363,6 +411,34 @@ export class RewardsService {
       : 0n;
 
     return rewards.map((r) => {
+      const { loyaltyProgram, ...rewardFields } = r;
+      const effectiveProgram = r.loyaltyProgramId
+        ? loyaltyProgram
+        : activeCafeProgram;
+      const programActive =
+        Boolean(effectiveProgram) &&
+        effectiveProgram!.status === LoyaltyProgramStatus.ACTIVE;
+
+      let meetsMinRedeemPoints = true;
+      if (
+        programActive &&
+        effectiveProgram!.type === LoyaltyProgramType.POINTS_BASED &&
+        r.pointsRequired > 0
+      ) {
+        const cfg = validateProgramConfiguration(
+          effectiveProgram!.type,
+          effectiveProgram!.configuration,
+        ) as PointsProgramConfig;
+        if (cfg.minRedeemPoints > 0 && r.pointsRequired < cfg.minRedeemPoints) {
+          meetsMinRedeemPoints = false;
+        }
+      }
+
+      const priorCount = redemptionCountByReward.get(r.id) ?? 0;
+      const withinMaxRedemptions =
+        !r.maxRedemptionsPerCustomer ||
+        priorCount < r.maxRedemptionsPerCustomer;
+
       const meetsPoints =
         r.pointsRequired <= 0 || currentPoints >= r.pointsRequired;
       const meetsVisits =
@@ -372,8 +448,14 @@ export class RewardsService {
         currentSpendingMinor >= toMinorUnits(r.requiredSpending);
 
       return {
-        ...r,
-        isEligible: meetsPoints && meetsVisits && meetsSpending,
+        ...rewardFields,
+        isEligible:
+          programActive &&
+          withinMaxRedemptions &&
+          meetsMinRedeemPoints &&
+          meetsPoints &&
+          meetsVisits &&
+          meetsSpending,
       };
     });
   }
@@ -533,9 +615,20 @@ export class RewardsService {
     const redemption = await runWithTxRetry(() =>
       this.prisma.$transaction(async (tx) => {
         // Canonical per-(customer, cafe) lock prevents concurrent races & deadlocks
-        await tx.$queryRaw`
-          SELECT "id" FROM "memberships" WHERE "id" = ${membership.id}::uuid FOR UPDATE
+        // Re-read membership status inside the lock to prevent suspended-membership TOCTOU (V47-004)
+        const lockedMemberships = await tx.$queryRaw<
+          Array<{ id: string; status: string }>
+        >`
+          SELECT "id", "status" FROM "memberships" WHERE "id" = ${membership.id}::uuid FOR UPDATE
         `;
+        if (
+          lockedMemberships.length !== 1 ||
+          lockedMemberships[0].status !== MembershipStatus.ACTIVE
+        ) {
+          throw new ForbiddenException(
+            'Customer does not have an active membership in this cafe',
+          );
+        }
 
         // Re-check idempotency inside lock
         const lockedReplay = await tx.rewardRedemption.findUnique({
@@ -608,6 +701,12 @@ export class RewardsService {
                 status: LoyaltyProgramStatus.ACTIVE,
               },
             });
+
+        if (!txProgram || txProgram.status !== LoyaltyProgramStatus.ACTIVE) {
+          throw new BadRequestException(
+            'Loyalty program for this reward is missing, inactive, or archived',
+          );
+        }
 
         // Safe maxRedemptionsPerCustomer check under lock
         if (txReward.maxRedemptionsPerCustomer) {
@@ -744,14 +843,6 @@ export class RewardsService {
             );
           }
 
-          const consumedBuckets =
-            await this.expirationService.consumeBucketsFifo(
-              tx,
-              account.id,
-              txReward.pointsRequired,
-              txNow,
-            );
-
           const updatedAccount = await tx.loyaltyAccount.update({
             where: { id: account.id },
             data: {
@@ -760,7 +851,7 @@ export class RewardsService {
             },
           });
 
-          await tx.loyaltyTransaction.create({
+          const redeemTx = await tx.loyaltyTransaction.create({
             data: {
               tenantId,
               cafeId: branch.cafeId,
@@ -771,6 +862,26 @@ export class RewardsService {
               points: -txReward.pointsRequired,
               balanceAfter: updatedAccount.pointsBalance,
               description: `Redeemed reward: ${txReward.name}`,
+              metadata: {
+                rewardId: txReward.id,
+                branchId: branch.id,
+              },
+            },
+          });
+
+          const consumedBuckets =
+            await this.expirationService.consumeBucketsFifo(tx, {
+              tenantId,
+              cafeId: branch.cafeId,
+              loyaltyAccountId: account.id,
+              loyaltyTransactionId: redeemTx.id,
+              pointsToConsume: txReward.pointsRequired,
+              now: txNow,
+            });
+
+          await tx.loyaltyTransaction.update({
+            where: { id: redeemTx.id },
+            data: {
               metadata: {
                 rewardId: txReward.id,
                 branchId: branch.id,
@@ -947,7 +1058,17 @@ export class RewardsService {
       cafeId,
     );
 
-    const where = { tenantId, cafeId };
+    const effectiveBranchId =
+      staffRole === TenantRole.CASHIER ||
+      (staffRole === TenantRole.MANAGER && staffBranchId)
+        ? staffBranchId!
+        : undefined;
+
+    const where: Prisma.RewardRedemptionWhereInput = {
+      tenantId,
+      cafeId,
+      ...(effectiveBranchId ? { branchId: effectiveBranchId } : {}),
+    };
     const [items, total] = await Promise.all([
       this.prisma.rewardRedemption.findMany({
         where,
@@ -1064,6 +1185,12 @@ export class RewardsService {
             status: LoyaltyProgramStatus.ACTIVE,
           },
         });
+
+    if (!program || program.status !== LoyaltyProgramStatus.ACTIVE) {
+      throw new BadRequestException(
+        'Loyalty program for this reward is missing, inactive, or archived',
+      );
+    }
 
     return { branch, customerId: customerId!, membership, reward, program };
   }

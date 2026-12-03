@@ -115,7 +115,9 @@ export class CafesService {
         branches: {
           where: {
             deletedAt: null,
-            ...(staffRole === TenantRole.CASHIER && staffBranchId
+            ...((staffRole === TenantRole.CASHIER ||
+              staffRole === TenantRole.MANAGER) &&
+            staffBranchId
               ? { id: staffBranchId }
               : {}),
           },

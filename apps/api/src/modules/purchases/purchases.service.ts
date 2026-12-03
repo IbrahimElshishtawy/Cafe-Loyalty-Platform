@@ -6,6 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import {
+  LoyaltyAllocationType,
   LoyaltyProgramStatus,
   LoyaltyProgramType,
   LoyaltyProgressEventType,
@@ -166,9 +167,20 @@ export class PurchasesService {
     const result = await runWithTxRetry(() =>
       this.prisma.$transaction(async (tx) => {
         // Canonical per-(customer, cafe) lock serializes concurrent purchases, refunds & redemptions
-        await tx.$queryRaw`
-          SELECT "id" FROM "memberships" WHERE "id" = ${membership.id}::uuid FOR UPDATE
+        // Re-read membership status inside the lock to prevent suspended-membership TOCTOU races
+        const lockedMemberships = await tx.$queryRaw<
+          Array<{ id: string; status: string }>
+        >`
+          SELECT "id", "status" FROM "memberships" WHERE "id" = ${membership.id}::uuid FOR UPDATE
         `;
+        if (
+          lockedMemberships.length !== 1 ||
+          lockedMemberships[0].status !== MembershipStatus.ACTIVE
+        ) {
+          throw new ForbiddenException(
+            'Customer does not have an active membership in this cafe',
+          );
+        }
 
         // Re-check cafe-scoped idempotency inside lock
         const lockedReplay = await tx.purchase.findUnique({
@@ -265,7 +277,7 @@ export class PurchasesService {
             },
           });
 
-          let previousBalance = 0;
+          let absorbedDeficit = 0;
           if (!account) {
             account = await tx.loyaltyAccount.create({
               data: {
@@ -274,33 +286,42 @@ export class PurchasesService {
                 customerId: customerId!,
                 membershipId: membership.id,
                 pointsBalance: calc.pointsEarned,
+                outstandingDeficit: 0,
                 lifetimePoints: calc.pointsEarned,
               },
             });
           } else {
             // Settle any expired buckets before crediting new points
-            previousBalance =
+            const previousBalance =
               await this.expirationService.settleExpiredBuckets(
                 tx,
                 account,
                 now,
               );
+            const currentDeficit = Math.max(
+              account.outstandingDeficit,
+              previousBalance < 0 ? Math.abs(previousBalance) : 0,
+            );
+            absorbedDeficit =
+              currentDeficit > 0
+                ? Math.min(calc.pointsEarned, currentDeficit)
+                : 0;
+            const nextOutstandingDeficit = Math.max(
+              0,
+              currentDeficit - absorbedDeficit,
+            );
+
             account = await tx.loyaltyAccount.update({
               where: { id: account.id },
               data: {
                 pointsBalance: { increment: calc.pointsEarned },
+                outstandingDeficit: nextOutstandingDeficit,
                 lifetimePoints: { increment: calc.pointsEarned },
               },
             });
           }
 
           updatedPointsBalance = account.pointsBalance;
-
-          // If customer had a negative recovery deficit, absorb earned points toward deficit
-          const absorbedDeficit =
-            previousBalance < 0
-              ? Math.min(calc.pointsEarned, Math.abs(previousBalance))
-              : 0;
           const bucketRemaining = calc.pointsEarned - absorbedDeficit;
 
           const earnTx = await tx.loyaltyTransaction.create({
@@ -317,13 +338,18 @@ export class PurchasesService {
               metadata: {
                 programVersion: calc.programVersion,
                 netEligibleAmount: fromMinorUnits(netEligibleMinor),
-                ...(absorbedDeficit > 0 ? { absorbedDeficit } : {}),
+                ...(absorbedDeficit > 0
+                  ? {
+                      absorbedDeficit,
+                      outstandingDeficitAfter: account.outstandingDeficit,
+                    }
+                  : {}),
               },
               expiresAt: calc.pointsExpiresAt,
             },
           });
 
-          await tx.loyaltyPointBucket.create({
+          const createdBucket = await tx.loyaltyPointBucket.create({
             data: {
               tenantId,
               cafeId: branch.cafeId,
@@ -333,9 +359,24 @@ export class PurchasesService {
               purchaseId: purchase.id,
               initialPoints: calc.pointsEarned,
               remainingPoints: bucketRemaining,
+              absorbedDeficitPoints: absorbedDeficit,
               expiresAt: calc.pointsExpiresAt,
             },
           });
+
+          if (absorbedDeficit > 0) {
+            await tx.loyaltyPointAllocation.create({
+              data: {
+                tenantId,
+                cafeId: branch.cafeId,
+                loyaltyAccountId: account.id,
+                bucketId: createdBucket.id,
+                loyaltyTransactionId: earnTx.id,
+                allocationType: LoyaltyAllocationType.DEFICIT_ABSORB,
+                points: absorbedDeficit,
+              },
+            });
+          }
         }
 
         if (
@@ -626,19 +667,28 @@ export class PurchasesService {
                 now,
               );
 
-            const nextBalance =
-              reversal.reversiblePoints > 0
-                ? (
-                    await tx.loyaltyAccount.update({
-                      where: { id: account.id },
-                      data: {
-                        pointsBalance: { decrement: reversal.reversiblePoints },
-                      },
-                    })
-                  ).pointsBalance
-                : settledBalance;
+            let nextBalance = settledBalance;
+            let nextOutstandingDeficit = account.outstandingDeficit;
 
-            await tx.loyaltyTransaction.create({
+            if (reversal.reversiblePoints > 0) {
+              const updatedAccount = await tx.loyaltyAccount.update({
+                where: { id: account.id },
+                data: {
+                  pointsBalance: { decrement: reversal.reversiblePoints },
+                  ...(reversal.unrecoveredDeficit > 0
+                    ? {
+                        outstandingDeficit: {
+                          increment: reversal.unrecoveredDeficit,
+                        },
+                      }
+                    : {}),
+                },
+              });
+              nextBalance = updatedAccount.pointsBalance;
+              nextOutstandingDeficit = updatedAccount.outstandingDeficit;
+            }
+
+            const refundTx = await tx.loyaltyTransaction.create({
               data: {
                 tenantId,
                 cafeId: purchase.cafeId,
@@ -659,10 +709,41 @@ export class PurchasesService {
                   fromOwnBucket: reversal.fromOwnBucket,
                   offsetFromOtherBuckets: reversal.offsetFromOtherBuckets,
                   offsetBuckets: reversal.offsetBuckets,
+                  unrecoveredDeficit: reversal.unrecoveredDeficit,
+                  outstandingDeficitAfter: nextOutstandingDeficit,
                   negativeBalanceRecoveryApplied: nextBalance < 0,
                 },
               },
             });
+
+            // Write immutable REFUND_OWN and REFUND_OFFSET allocation records
+            for (const own of reversal.ownBucketDeductions) {
+              await tx.loyaltyPointAllocation.create({
+                data: {
+                  tenantId,
+                  cafeId: purchase.cafeId,
+                  loyaltyAccountId: account.id,
+                  bucketId: own.bucketId,
+                  loyaltyTransactionId: refundTx.id,
+                  allocationType: LoyaltyAllocationType.REFUND_OWN,
+                  points: own.refunded,
+                },
+              });
+            }
+
+            for (const off of reversal.offsetBuckets) {
+              await tx.loyaltyPointAllocation.create({
+                data: {
+                  tenantId,
+                  cafeId: purchase.cafeId,
+                  loyaltyAccountId: account.id,
+                  bucketId: off.bucketId,
+                  loyaltyTransactionId: refundTx.id,
+                  allocationType: LoyaltyAllocationType.REFUND_OFFSET,
+                  points: off.offset,
+                },
+              });
+            }
           }
         }
 

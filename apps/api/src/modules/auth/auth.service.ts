@@ -8,7 +8,7 @@ import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Prisma, UserStatus } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
-import { createHash, randomBytes } from 'crypto';
+import { createHash, randomBytes, randomUUID } from 'crypto';
 import { runWithTxRetry } from '../../common/services/staff-authorization.service';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
@@ -147,6 +147,11 @@ export class AuthService {
   }
 
   async refresh(dto: RefreshTokenDto, ipAddress?: string) {
+    // Stamp arrival time BEFORE JWT verification and DB row locking so truly concurrent
+    // in-flight requests (multi-tab races) are deterministically distinguished from
+    // post-response sequential replay attacks.
+    const requestReceivedAt = new Date();
+
     if (!dto.refreshToken) {
       throw new UnauthorizedException('Refresh token is required');
     }
@@ -169,29 +174,29 @@ export class AuthService {
     }
 
     const tokenHash = this.hashToken(dto.refreshToken);
-    const now = new Date();
 
     const outcome = await runWithTxRetry(() =>
       this.prisma.$transaction(async (tx) => {
+        // Acquire exclusive row lock on the refresh token row to serialize concurrent callers
+        await tx.$queryRaw`
+          SELECT "id" FROM "refresh_tokens" WHERE "token_hash" = ${tokenHash} FOR UPDATE
+        `;
+
         const storedToken = await tx.refreshToken.findUnique({
           where: { tokenHash },
-          include: { user: true },
+          include: {
+            user: true,
+            replacedBy: {
+              select: { id: true, revokedAt: true, expiresAt: true },
+            },
+          },
         });
 
         if (!storedToken) {
           throw new UnauthorizedException('Refresh token not recognized');
         }
 
-        if (storedToken.revokedAt) {
-          return {
-            status: 'REUSE_DETECTED' as const,
-            userId: storedToken.userId,
-          };
-        }
-
-        if (storedToken.expiresAt < now) {
-          throw new UnauthorizedException('Refresh token expired');
-        }
+        const now = new Date();
 
         if (
           storedToken.user.deletedAt !== null ||
@@ -200,31 +205,61 @@ export class AuthService {
           throw new UnauthorizedException('Account is inactive');
         }
 
-        // Atomic single-use consumption: only one concurrent caller can claim revokedAt: null
+        if (storedToken.expiresAt < now) {
+          throw new UnauthorizedException('Refresh token expired');
+        }
+
+        if (storedToken.revokedAt) {
+          // Concurrent multi-tab race: request arrived before the winning rotation finished,
+          // and the replacement token is still active. Do NOT revoke the winning token/family.
+          const isConcurrentInFlightRace =
+            storedToken.usedAt !== null &&
+            storedToken.replacedBy !== null &&
+            storedToken.replacedBy.revokedAt === null &&
+            requestReceivedAt.getTime() <= storedToken.usedAt.getTime();
+
+          if (isConcurrentInFlightRace) {
+            return {
+              status: 'CONCURRENT_CONFLICT' as const,
+            };
+          }
+
+          return {
+            status: 'REUSE_DETECTED' as const,
+            userId: storedToken.userId,
+            familyId: storedToken.familyId,
+          };
+        }
+
+        // Issue replacement token within the exact same familyId
+        const { tokenId: replacementTokenId, ...tokens } =
+          await this.issueTokenPairWithMeta(
+            storedToken.user.id,
+            storedToken.user.platformRole,
+            storedToken.deviceInfo ?? undefined,
+            ipAddress,
+            storedToken.familyId,
+            tx,
+          );
+
+        const rotatedAt = new Date();
         const consumed = await tx.refreshToken.updateMany({
           where: {
             id: storedToken.id,
             revokedAt: null,
           },
           data: {
-            revokedAt: now,
+            revokedAt: rotatedAt,
+            usedAt: rotatedAt,
+            replacedByTokenId: replacementTokenId,
           },
         });
 
         if (consumed.count !== 1) {
           return {
-            status: 'REUSE_DETECTED' as const,
-            userId: storedToken.userId,
+            status: 'CONCURRENT_CONFLICT' as const,
           };
         }
-
-        const tokens = await this.issueTokenPair(
-          storedToken.user.id,
-          storedToken.user.platformRole,
-          storedToken.deviceInfo ?? undefined,
-          ipAddress,
-          tx,
-        );
 
         return {
           status: 'ROTATED' as const,
@@ -233,10 +268,23 @@ export class AuthService {
       }),
     );
 
+    if (outcome.status === 'CONCURRENT_CONFLICT') {
+      throw new ConflictException({
+        code: 'REFRESH_CONCURRENT_ROTATION',
+        message:
+          'Refresh token was already rotated concurrently; retry with the updated session.',
+      });
+    }
+
     if (outcome.status === 'REUSE_DETECTED') {
-      // Reuse detection persisted outside the rolled-back/read-only path: revoke all user sessions
+      // Family-scoped reuse detection: revoke ONLY the compromised token family,
+      // preserving unrelated active device sessions for the user.
       await this.prisma.refreshToken.updateMany({
-        where: { userId: outcome.userId, revokedAt: null },
+        where: {
+          userId: outcome.userId,
+          familyId: outcome.familyId,
+          revokedAt: null,
+        },
         data: { revokedAt: new Date() },
       });
       await this.auditService.log({
@@ -244,10 +292,11 @@ export class AuthService {
         action: 'AUTH_REFRESH_REUSE_DETECTED',
         entityType: 'User',
         entityId: outcome.userId,
+        metadata: { familyId: outcome.familyId },
         ipAddress,
       });
       throw new UnauthorizedException(
-        'Refresh token reuse detected. All sessions have been revoked.',
+        'Refresh token reuse detected. Session family has been revoked.',
       );
     }
 
@@ -262,10 +311,16 @@ export class AuthService {
       });
     } else {
       const tokenHash = this.hashToken(dto.refreshToken);
-      await this.prisma.refreshToken.updateMany({
-        where: { userId, tokenHash, revokedAt: null },
-        data: { revokedAt: new Date() },
+      const token = await this.prisma.refreshToken.findFirst({
+        where: { userId, tokenHash },
+        select: { familyId: true },
       });
+      if (token) {
+        await this.prisma.refreshToken.updateMany({
+          where: { userId, familyId: token.familyId, revokedAt: null },
+          data: { revokedAt: new Date() },
+        });
+      }
     }
 
     await this.auditService.log({
@@ -318,6 +373,25 @@ export class AuthService {
     ipAddress?: string,
     tx?: Prisma.TransactionClient,
   ) {
+    const { tokenId: _tokenId, ...tokens } = await this.issueTokenPairWithMeta(
+      userId,
+      platformRole,
+      deviceInfo,
+      ipAddress,
+      randomUUID(),
+      tx,
+    );
+    return tokens;
+  }
+
+  private async issueTokenPairWithMeta(
+    userId: string,
+    platformRole: string,
+    deviceInfo?: string,
+    ipAddress?: string,
+    familyId: string = randomUUID(),
+    tx?: Prisma.TransactionClient,
+  ) {
     const accessSecret =
       this.configService.getOrThrow<string>('JWT_ACCESS_SECRET');
     const accessExpiresIn = this.configService.get<string>(
@@ -339,7 +413,7 @@ export class AuthService {
         { secret: accessSecret, expiresIn: accessExpiresIn as any },
       ),
       this.jwtService.signAsync(
-        { sub: userId, role: platformRole, type: 'refresh', jti },
+        { sub: userId, role: platformRole, type: 'refresh', jti, fam: familyId },
         { secret: refreshSecret, expiresIn: refreshExpiresIn as any },
       ),
     ]);
@@ -348,17 +422,20 @@ export class AuthService {
     expiresAt.setDate(expiresAt.getDate() + REFRESH_TOKEN_TTL_DAYS);
 
     const db = tx ?? this.prisma;
-    await db.refreshToken.create({
+    const created = await db.refreshToken.create({
       data: {
         userId,
+        familyId,
         tokenHash: this.hashToken(refreshToken),
         deviceInfo: deviceInfo ?? null,
         ipAddress: ipAddress ?? null,
         expiresAt,
       },
+      select: { id: true },
     });
 
     return {
+      tokenId: created.id,
       accessToken,
       refreshToken,
       tokenType: 'Bearer',

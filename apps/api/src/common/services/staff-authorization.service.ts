@@ -82,7 +82,9 @@ export class StaffAuthorizationService {
     staffRole: TenantRole | 'SUPER_ADMIN',
     staffBranchId: string | null | undefined,
     targetCafeId: string,
+    options?: { requireActive?: boolean },
   ) {
+    const requireActive = options?.requireActive ?? false;
     const cafe = await this.prisma.cafe.findFirst({
       where: { id: targetCafeId, tenantId, deletedAt: null },
       select: { id: true, name: true, status: true },
@@ -90,6 +92,10 @@ export class StaffAuthorizationService {
 
     if (!cafe) {
       throw new NotFoundException('Cafe not found in this tenant');
+    }
+
+    if (requireActive && cafe.status !== CafeStatus.ACTIVE) {
+      throw new ForbiddenException('Cafe is currently inactive or suspended');
     }
 
     if (

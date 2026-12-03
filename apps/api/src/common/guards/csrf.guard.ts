@@ -24,12 +24,6 @@ export class CsrfGuard implements CanActivate {
       return true;
     }
 
-    // Bearer-authenticated API/mobile clients are not vulnerable to cookie CSRF
-    const authHeader = req.headers?.authorization as string | undefined;
-    if (authHeader && authHeader.toLowerCase().startsWith('bearer ')) {
-      return true;
-    }
-
     const cookies = parseCookies(req.headers?.cookie);
     const hasAuthCookie = Boolean(
       cookies[ACCESS_COOKIE_NAME] || cookies[REFRESH_COOKIE_NAME],
@@ -41,8 +35,23 @@ export class CsrfGuard implements CanActivate {
     }
 
     // Allow login/register even if a stale cookie is present in the browser
-    const path = String(req.originalUrl || req.url || '');
+    const path = String(req.originalUrl || req.url || '').split('?')[0];
     if (path.endsWith('/auth/login') || path.endsWith('/auth/register')) {
+      return true;
+    }
+
+    // AUD-013: Cookie-capable auth lifecycle endpoints (/auth/refresh, /auth/logout)
+    // MUST NEVER bypass CSRF merely because an Authorization: Bearer header is attached.
+    const isCookieAuthLifecycleEndpoint =
+      path.endsWith('/auth/refresh') || path.endsWith('/auth/logout');
+
+    // Bearer-authenticated API/mobile clients (non-cookie endpoints) are not vulnerable to cookie CSRF
+    const authHeader = req.headers?.authorization as string | undefined;
+    if (
+      !isCookieAuthLifecycleEndpoint &&
+      authHeader &&
+      authHeader.toLowerCase().startsWith('bearer ')
+    ) {
       return true;
     }
 

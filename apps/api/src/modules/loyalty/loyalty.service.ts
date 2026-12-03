@@ -48,6 +48,7 @@ export class LoyaltyService {
       staffRole,
       staffBranchId,
       dto.cafeId,
+      { requireActive: true },
     );
 
     const validatedConfig = validateProgramConfiguration(
@@ -166,6 +167,7 @@ export class LoyaltyService {
       staffRole,
       staffBranchId,
       existingPreCheck.cafeId,
+      { requireActive: true },
     );
 
     try {
@@ -291,6 +293,7 @@ export class LoyaltyService {
       staffRole,
       staffBranchId,
       existing.cafeId,
+      { requireActive: true },
     );
 
     try {
@@ -377,11 +380,13 @@ export class LoyaltyService {
       pointsWallet: membership.loyaltyAccount
         ? {
             currentBalance: effectivePointsBalance,
+            outstandingDeficit: membership.loyaltyAccount.outstandingDeficit,
             lifetimeEarned: membership.loyaltyAccount.lifetimePoints,
             lifetimeRedeemed: membership.loyaltyAccount.lifetimeRedeemed,
           }
         : {
             currentBalance: 0,
+            outstandingDeficit: 0,
             lifetimeEarned: 0,
             lifetimeRedeemed: 0,
           },

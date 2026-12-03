@@ -100,6 +100,14 @@ enum LoyaltyTransactionType {
   EXPIRE
 }
 
+enum LoyaltyAllocationType {
+  REDEEM
+  EXPIRE
+  REFUND_OWN
+  REFUND_OFFSET
+  DEFICIT_ABSORB
+}
+
 enum LoyaltyProgramType {
   POINTS_BASED
   VISITS_BASED
@@ -231,18 +239,25 @@ model User {
 }
 
 model RefreshToken {
-  id         String    @id @default(uuid()) @db.Uuid
-  userId     String    @map("user_id") @db.Uuid
-  tokenHash  String    @unique @map("token_hash")
-  deviceInfo String?   @map("device_info")
-  ipAddress  String?   @map("ip_address")
-  expiresAt  DateTime  @map("expires_at")
-  revokedAt  DateTime? @map("revoked_at")
-  createdAt  DateTime  @default(now()) @map("created_at")
+  id                String    @id @default(uuid()) @db.Uuid
+  userId            String    @map("user_id") @db.Uuid
+  familyId          String    @default(uuid()) @map("family_id") @db.Uuid
+  tokenHash         String    @unique @map("token_hash")
+  replacedByTokenId String?   @unique @map("replaced_by_token_id") @db.Uuid
+  deviceInfo        String?   @map("device_info")
+  ipAddress         String?   @map("ip_address")
+  expiresAt         DateTime  @map("expires_at")
+  usedAt            DateTime? @map("used_at")
+  revokedAt         DateTime? @map("revoked_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user       User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  replacedBy RefreshToken? @relation("RefreshTokenReplacement", fields: [replacedByTokenId], references: [id], onDelete: SetNull)
+  replaces   RefreshToken? @relation("RefreshTokenReplacement")
 
   @@index([userId])
+  @@index([familyId])
+  @@index([userId, familyId, revokedAt])
   @@index([expiresAt])
   @@map("refresh_tokens")
 }
@@ -307,6 +322,7 @@ model Tenant {
   loyaltyAccounts         LoyaltyAccount[]
   loyaltyTransactions     LoyaltyTransaction[]
   loyaltyPointBuckets     LoyaltyPointBucket[]
+  loyaltyPointAllocations LoyaltyPointAllocation[]
   loyaltyProgresses       CustomerLoyaltyProgress[]
   loyaltyProgressEvents   LoyaltyProgressEvent[]
   rewards                 Reward[]
@@ -366,6 +382,7 @@ model Cafe {
   loyaltyAccounts       LoyaltyAccount[]
   loyaltyTransactions   LoyaltyTransaction[]
   loyaltyPointBuckets   LoyaltyPointBucket[]
+  loyaltyPointAllocations LoyaltyPointAllocation[]
   loyaltyProgresses     CustomerLoyaltyProgress[]
   loyaltyProgressEvents LoyaltyProgressEvent[]
   rewards               Reward[]
@@ -634,23 +651,25 @@ model Purchase {
 }
 
 model LoyaltyAccount {
-  id               String   @id @default(uuid()) @db.Uuid
-  tenantId         String   @map("tenant_id") @db.Uuid
-  cafeId           String   @map("cafe_id") @db.Uuid
-  customerId       String   @map("customer_id") @db.Uuid
-  membershipId     String   @unique @map("membership_id") @db.Uuid
-  pointsBalance    Int      @default(0) @map("points_balance")
-  lifetimePoints   Int      @default(0) @map("lifetime_points")
-  lifetimeRedeemed Int      @default(0) @map("lifetime_redeemed")
-  createdAt        DateTime @default(now()) @map("created_at")
-  updatedAt        DateTime @updatedAt @map("updated_at")
+  id                 String   @id @default(uuid()) @db.Uuid
+  tenantId           String   @map("tenant_id") @db.Uuid
+  cafeId             String   @map("cafe_id") @db.Uuid
+  customerId         String   @map("customer_id") @db.Uuid
+  membershipId       String   @unique @map("membership_id") @db.Uuid
+  pointsBalance      Int      @default(0) @map("points_balance")
+  outstandingDeficit Int      @default(0) @map("outstanding_deficit")
+  lifetimePoints     Int      @default(0) @map("lifetime_points")
+  lifetimeRedeemed   Int      @default(0) @map("lifetime_redeemed")
+  createdAt          DateTime @default(now()) @map("created_at")
+  updatedAt          DateTime @updatedAt @map("updated_at")
 
-  tenant       Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cafe         Cafe                 @relation(fields: [cafeId], references: [id], onDelete: Cascade)
-  customer     User                 @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  membership   Membership           @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  tenant       Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe         Cafe                     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer     User                     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  membership   Membership               @relation(fields: [membershipId], references: [id], onDelete: Cascade)
   transactions LoyaltyTransaction[]
   pointBuckets LoyaltyPointBucket[]
+  allocations  LoyaltyPointAllocation[]
 
   @@unique([cafeId, customerId])
   @@index([tenantId, cafeId])
@@ -678,8 +697,9 @@ model LoyaltyTransaction {
   customer         User                @relation(fields: [customerId], references: [id], onDelete: Cascade)
   loyaltyAccount   LoyaltyAccount      @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
   purchase         Purchase?           @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
-  rewardRedemption RewardRedemption?   @relation(fields: [rewardRedemptionId], references: [id], onDelete: SetNull)
+  rewardRedemption RewardRedemption?        @relation(fields: [rewardRedemptionId], references: [id], onDelete: SetNull)
   pointBucket      LoyaltyPointBucket?
+  allocations      LoyaltyPointAllocation[]
 
   @@index([tenantId, cafeId, createdAt])
   @@index([loyaltyAccountId, createdAt])
@@ -688,31 +708,61 @@ model LoyaltyTransaction {
 }
 
 model LoyaltyPointBucket {
-  id                String    @id @default(uuid()) @db.Uuid
-  tenantId          String    @map("tenant_id") @db.Uuid
-  cafeId            String    @map("cafe_id") @db.Uuid
-  customerId        String    @map("customer_id") @db.Uuid
-  loyaltyAccountId  String    @map("loyalty_account_id") @db.Uuid
-  earnTransactionId String    @unique @map("earn_transaction_id") @db.Uuid
-  purchaseId        String?   @map("purchase_id") @db.Uuid
-  initialPoints     Int       @map("initial_points")
-  remainingPoints   Int       @map("remaining_points")
-  expiredPoints     Int       @default(0) @map("expired_points")
-  expiresAt         DateTime? @map("expires_at")
-  expiredAt         DateTime? @map("expired_at")
-  createdAt         DateTime  @default(now()) @map("created_at")
-  updatedAt         DateTime  @updatedAt @map("updated_at")
+  id                    String    @id @default(uuid()) @db.Uuid
+  tenantId              String    @map("tenant_id") @db.Uuid
+  cafeId                String    @map("cafe_id") @db.Uuid
+  customerId            String    @map("customer_id") @db.Uuid
+  loyaltyAccountId      String    @map("loyalty_account_id") @db.Uuid
+  earnTransactionId     String    @unique @map("earn_transaction_id") @db.Uuid
+  purchaseId            String?   @map("purchase_id") @db.Uuid
+  initialPoints         Int       @map("initial_points")
+  remainingPoints       Int       @map("remaining_points")
+  redeemedPoints        Int       @default(0) @map("redeemed_points")
+  expiredPoints         Int       @default(0) @map("expired_points")
+  refundedPoints        Int       @default(0) @map("refunded_points")
+  offsetPoints          Int       @default(0) @map("offset_points")
+  absorbedDeficitPoints Int       @default(0) @map("absorbed_deficit_points")
+  expiresAt             DateTime? @map("expires_at")
+  expiredAt             DateTime? @map("expired_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
 
-  tenant          Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  cafe            Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
-  customer        User               @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  loyaltyAccount  LoyaltyAccount     @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
-  earnTransaction LoyaltyTransaction @relation(fields: [earnTransactionId], references: [id], onDelete: Cascade)
-  purchase        Purchase?          @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  tenant          Tenant                   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe            Cafe                     @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  customer        User                     @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  loyaltyAccount  LoyaltyAccount           @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
+  earnTransaction LoyaltyTransaction       @relation(fields: [earnTransactionId], references: [id], onDelete: Cascade)
+  purchase        Purchase?                @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  allocations     LoyaltyPointAllocation[]
 
   @@index([loyaltyAccountId, expiresAt, createdAt])
+  @@index([tenantId, cafeId, loyaltyAccountId])
   @@index([purchaseId])
   @@map("loyalty_point_buckets")
+}
+
+model LoyaltyPointAllocation {
+  id                   String                @id @default(uuid()) @db.Uuid
+  tenantId             String                @map("tenant_id") @db.Uuid
+  cafeId               String                @map("cafe_id") @db.Uuid
+  loyaltyAccountId     String                @map("loyalty_account_id") @db.Uuid
+  bucketId             String                @map("bucket_id") @db.Uuid
+  loyaltyTransactionId String                @map("loyalty_transaction_id") @db.Uuid
+  allocationType       LoyaltyAllocationType @map("allocation_type")
+  points               Int
+  createdAt            DateTime              @default(now()) @map("created_at")
+
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  cafe               Cafe               @relation(fields: [cafeId], references: [id], onDelete: Cascade)
+  loyaltyAccount     LoyaltyAccount     @relation(fields: [loyaltyAccountId], references: [id], onDelete: Cascade)
+  bucket             LoyaltyPointBucket @relation(fields: [bucketId], references: [id], onDelete: Cascade)
+  loyaltyTransaction LoyaltyTransaction @relation(fields: [loyaltyTransactionId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, cafeId, createdAt])
+  @@index([bucketId, allocationType])
+  @@index([loyaltyTransactionId])
+  @@index([loyaltyAccountId, createdAt])
+  @@map("loyalty_point_allocations")
 }
 
 model CustomerLoyaltyProgress {
@@ -939,4 +989,14 @@ model AuditLog {
   @@index([actorId, createdAt])
   @@index([entityType, entityId])
   @@map("audit_logs")
+}
+
+model RateLimitEntry {
+  key          String    @id
+  totalHits    Int       @default(0) @map("total_hits")
+  expiresAt    DateTime  @map("expires_at")
+  blockedUntil DateTime? @map("blocked_until")
+
+  @@index([expiresAt])
+  @@map("rate_limit_entries")
 }

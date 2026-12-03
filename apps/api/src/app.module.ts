@@ -5,7 +5,9 @@ import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AllExceptionsFilter } from './common/filters/http-exception.filter';
 import { CsrfGuard } from './common/guards/csrf.guard';
 import { JwtAuthGuard } from './common/guards/jwt-auth.guard';
+import { PostgresThrottlerStorage } from './common/services/postgres-throttler.storage';
 import { DatabaseModule } from './database/database.module';
+import { PrismaService } from './database/prisma.service';
 import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BranchesModule } from './modules/branches/branches.module';
@@ -25,16 +27,27 @@ import { VisitsModule } from './modules/visits/visits.module';
       isGlobal: true,
       envFilePath: ['.env', '.env.local'],
     }),
-    ThrottlerModule.forRootAsync({
-      inject: [ConfigService],
-      useFactory: (config: ConfigService) => [
-        {
-          ttl: Number(config.get('THROTTLE_TTL_MS', 60000)),
-          limit: Number(config.get('THROTTLE_LIMIT', 100)),
-        },
-      ],
-    }),
     DatabaseModule,
+    ThrottlerModule.forRootAsync({
+      imports: [DatabaseModule],
+      inject: [ConfigService, PrismaService],
+      useFactory: (config: ConfigService, prisma: PrismaService) => {
+        const storageMode = (
+          config.get<string>('THROTTLE_STORAGE') || 'postgres'
+        ).toLowerCase();
+        return {
+          throttlers: [
+            {
+              ttl: Number(config.get('THROTTLE_TTL_MS', 60000)),
+              limit: Number(config.get('THROTTLE_LIMIT', 100)),
+            },
+          ],
+          ...(storageMode === 'memory'
+            ? {}
+            : { storage: new PostgresThrottlerStorage(prisma) }),
+        };
+      },
+    }),
     AuditModule,
     HealthModule,
     AuthModule,

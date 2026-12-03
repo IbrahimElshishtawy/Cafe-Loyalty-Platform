@@ -48,3 +48,57 @@ export function decryptToken(ciphertext: string, secret: string): string {
   ]);
   return decrypted.toString('utf8');
 }
+
+/**
+ * Versioned encryption format supporting zero-downtime key rotation:
+ *   v:<keyId>:<iv>.<authTag>.<ciphertext>
+ */
+export function encryptTokenVersioned(
+  plaintext: string,
+  keyId: string,
+  secret: string,
+): string {
+  const safeKeyId = keyId.trim() || 'v1';
+  return `v:${safeKeyId}:${encryptToken(plaintext, secret)}`;
+}
+
+/**
+ * Decrypts both versioned (`v:<keyId>:<iv>.<tag>.<data>`) and legacy unversioned
+ * (`<iv>.<tag>.<data>`) ciphertexts using the configured keyring (active + previous keys).
+ */
+export function decryptTokenWithKeyring(
+  ciphertext: string,
+  keyring: Map<string, string>,
+): string {
+  if (ciphertext.startsWith('v:')) {
+    const firstSep = ciphertext.indexOf(':', 2);
+    if (firstSep === -1) {
+      throw new Error('Invalid versioned encrypted token format');
+    }
+    const keyId = ciphertext.slice(2, firstSep);
+    const payload = ciphertext.slice(firstSep + 1);
+    const secret = keyring.get(keyId);
+    if (secret) {
+      return decryptToken(payload, secret);
+    }
+    // Fallback: try all available keys in case keyId alias changed
+    for (const candidate of keyring.values()) {
+      try {
+        return decryptToken(payload, candidate);
+      } catch {
+        // continue trying remaining keys
+      }
+    }
+    throw new Error(`Unable to decrypt token for key version "${keyId}"`);
+  }
+
+  // Legacy unversioned ciphertext: try active key first, then previous keys
+  for (const candidate of keyring.values()) {
+    try {
+      return decryptToken(ciphertext, candidate);
+    } catch {
+      // continue trying remaining keys
+    }
+  }
+  throw new Error('Unable to decrypt token with configured keyring');
+}

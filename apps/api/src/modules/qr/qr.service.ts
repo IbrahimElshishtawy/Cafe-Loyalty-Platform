@@ -18,8 +18,8 @@ import {
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import {
-  decryptToken,
-  encryptToken,
+  decryptTokenWithKeyring,
+  encryptTokenVersioned,
   generateSecureToken,
   sha256,
 } from '../../common/utilities/crypto.util';
@@ -74,9 +74,41 @@ export function resolveAndValidateQrEncryptionKey(
   return key;
 }
 
+export function buildQrKeyring(
+  activeKeyId: string | undefined,
+  activeKey: string,
+  previousKeysRaw: string | undefined,
+): { activeKeyId: string; keyring: Map<string, string> } {
+  const keyId = activeKeyId?.trim() || 'v1';
+  const keyring = new Map<string, string>([[keyId, activeKey]]);
+
+  if (previousKeysRaw?.trim()) {
+    const entries = previousKeysRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    entries.forEach((entry, idx) => {
+      const sep = entry.indexOf(':');
+      if (sep > 0) {
+        const prevId = entry.slice(0, sep).trim();
+        const prevSecret = entry.slice(sep + 1).trim();
+        if (prevId && prevSecret && !keyring.has(prevId)) {
+          keyring.set(prevId, prevSecret);
+        }
+      } else {
+        keyring.set(`prev_${idx + 1}`, entry);
+      }
+    });
+  }
+
+  return { activeKeyId: keyId, keyring };
+}
+
 @Injectable()
 export class QrService {
   private readonly encryptionKey: string;
+  private readonly activeKeyId: string;
+  private readonly keyring: Map<string, string>;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -88,6 +120,13 @@ export class QrService {
       this.configService.get<string>('QR_ENCRYPTION_KEY'),
       this.configService.get<string>('NODE_ENV'),
     );
+    const { activeKeyId, keyring } = buildQrKeyring(
+      this.configService.get<string>('QR_ENCRYPTION_KEY_ID'),
+      this.encryptionKey,
+      this.configService.get<string>('QR_ENCRYPTION_KEYS_PREVIOUS'),
+    );
+    this.activeKeyId = activeKeyId;
+    this.keyring = keyring;
   }
 
   async getOrCreateCustomerQr(customerId: string) {
@@ -104,7 +143,7 @@ export class QrService {
       return {
         id: existing.id,
         tokenType: existing.tokenType,
-        qrCode: decryptToken(existing.tokenCiphertext, this.encryptionKey),
+        qrCode: decryptTokenWithKeyring(existing.tokenCiphertext, this.keyring),
         createdAt: existing.createdAt,
       };
     }
@@ -119,7 +158,11 @@ export class QrService {
   ) {
     const rawCode = `cu_${generateSecureToken(24)}`;
     const tokenHash = sha256(rawCode);
-    const tokenCiphertext = encryptToken(rawCode, this.encryptionKey);
+    const tokenCiphertext = encryptTokenVersioned(
+      rawCode,
+      this.activeKeyId,
+      this.encryptionKey,
+    );
 
     const created = await this.prisma.$transaction(async (tx) => {
       await tx.qrToken.updateMany({
@@ -173,7 +216,11 @@ export class QrService {
   ) {
     const rawCode = `br_${generateSecureToken(24)}`;
     const tokenHash = sha256(rawCode);
-    const tokenCiphertext = encryptToken(rawCode, this.encryptionKey);
+    const tokenCiphertext = encryptTokenVersioned(
+      rawCode,
+      this.activeKeyId,
+      this.encryptionKey,
+    );
 
     return tx.qrToken.create({
       data: {
@@ -250,7 +297,11 @@ export class QrService {
 
     const rawCode = `br_${generateSecureToken(24)}`;
     const tokenHash = sha256(rawCode);
-    const tokenCiphertext = encryptToken(rawCode, this.encryptionKey);
+    const tokenCiphertext = encryptTokenVersioned(
+      rawCode,
+      this.activeKeyId,
+      this.encryptionKey,
+    );
 
     const created = await this.prisma.$transaction(async (tx) => {
       await tx.qrToken.updateMany({

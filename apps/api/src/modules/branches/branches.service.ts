@@ -3,7 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { TenantRole } from '@prisma/client';
+import { CafeStatus, TenantRole } from '@prisma/client';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
 import {
@@ -59,6 +59,10 @@ export class BranchesService {
 
         if (!cafe) {
           throw new NotFoundException('Cafe not found');
+        }
+
+        if (cafe.status !== CafeStatus.ACTIVE) {
+          throw new ForbiddenException('Cafe is currently inactive or suspended');
         }
 
         const maxBranches = cafe.tenant.subscriptionPlan?.maxBranches ?? 1;
@@ -119,13 +123,17 @@ export class BranchesService {
       cafeId,
     );
 
+    const scopedBranchId =
+      (staffRole === TenantRole.CASHIER || staffRole === TenantRole.MANAGER) &&
+      staffBranchId
+        ? staffBranchId
+        : undefined;
+
     const where = {
       tenantId,
       cafeId,
       deletedAt: null,
-      ...(staffRole === TenantRole.CASHIER && staffBranchId
-        ? { id: staffBranchId }
-        : {}),
+      ...(scopedBranchId ? { id: scopedBranchId } : {}),
     };
     const [items, total] = await Promise.all([
       this.prisma.branch.findMany({
