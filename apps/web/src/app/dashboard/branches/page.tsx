@@ -118,6 +118,12 @@ export default function BranchesAndStaffPage() {
   }, [activeCafe, activeTenantId, canManage, t]);
 
   useEffect(() => {
+    setBranchModalOpen(false);
+    setEditingBranch(null);
+    setEditingStaff(null);
+  }, [activeCafe?.id]);
+
+  useEffect(() => {
     loadData();
     return () => {
       abortRef.current?.abort();
@@ -192,12 +198,20 @@ export default function BranchesAndStaffPage() {
         staffBranchId && branches.some((b) => b.id === staffBranchId)
           ? staffBranchId
           : undefined;
+      if (staffRole === 'CASHIER' && !effectiveBranchId) {
+        throw new Error(
+          t(
+            'يرجى اختيار فرع صالح للكاشير قبل الإضافة',
+            'Please select a valid branch for Cashier before adding staff',
+          ),
+        );
+      }
       await apiRequest(`/tenants/${activeTenantId}/members`, {
         method: 'POST',
         body: {
           identifier: staffIdentifier.trim(),
           role: staffRole,
-          branchId: effectiveBranchId,
+          branchId: effectiveBranchId ?? null,
         },
       });
       setStaffModalOpen(false);
@@ -224,12 +238,20 @@ export default function BranchesAndStaffPage() {
     setEditStaffError(null);
     setEditStaffSaving(true);
     try {
+      if (editStaffRole === 'CASHIER' && !editStaffBranchId) {
+        throw new Error(
+          t(
+            'يرجى اختيار فرع صالح للكاشير',
+            'Please select a valid branch for Cashier',
+          ),
+        );
+      }
       await apiRequest(`/tenants/${activeTenantId}/members/${editingStaff.id}`, {
         method: 'PATCH',
         body: {
           role: editStaffRole,
           status: editStaffStatus,
-          ...(editStaffBranchId ? { branchId: editStaffBranchId } : {}),
+          branchId: editStaffBranchId || null,
         },
       });
       setEditingStaff(null);
@@ -533,6 +555,9 @@ export default function BranchesAndStaffPage() {
               onChange={(e) => setStaffBranchId(e.target.value)}
               className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3 text-sm"
             >
+              {staffRole !== 'CASHIER' && (
+                <option value="">{t('كل الفروع', 'All Branches')}</option>
+              )}
               {branches.map((b) => (
                 <option key={b.id} value={b.id}>
                   {b.name}

@@ -203,6 +203,9 @@ export class TenantsService {
         user: {
           select: { id: true, fullName: true, email: true, phone: true },
         },
+        branch: {
+          select: { id: true, name: true },
+        },
       },
     });
 
@@ -250,6 +253,9 @@ export class TenantsService {
       include: {
         user: {
           select: { id: true, fullName: true, email: true, phone: true },
+        },
+        branch: {
+          select: { id: true, name: true },
         },
       },
     });

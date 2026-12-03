@@ -7,6 +7,7 @@ import { Coffee } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
+import { formatApiError } from '@/services/api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -30,11 +31,7 @@ export default function LoginPage() {
       await login(identifier, password);
       router.push('/dashboard');
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : t('فشل تسجيل الدخول', 'Sign in failed'),
-      );
+      setError(formatApiError(err, t));
     } finally {
       setSubmitting(false);
     }

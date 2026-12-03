@@ -1,6 +1,12 @@
 'use client';
 
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+} from 'react';
 
 export type Locale = 'ar' | 'en';
 export type Theme = 'light' | 'dark';
@@ -45,10 +51,18 @@ export function AppPreferencesProvider({
     localStorage.setItem('cl_theme', theme);
   }, [theme]);
 
-  const toggleLocale = () => setLocale((prev) => (prev === 'ar' ? 'en' : 'ar'));
-  const toggleTheme = () =>
-    setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
-  const t = (ar: string, en: string) => (locale === 'ar' ? ar : en);
+  const toggleLocale = useCallback(
+    () => setLocale((prev) => (prev === 'ar' ? 'en' : 'ar')),
+    [],
+  );
+  const toggleTheme = useCallback(
+    () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light')),
+    [],
+  );
+  const t = useCallback(
+    (ar: string, en: string) => (locale === 'ar' ? ar : en),
+    [locale],
+  );
 
   return (
     <AppPreferencesContext.Provider

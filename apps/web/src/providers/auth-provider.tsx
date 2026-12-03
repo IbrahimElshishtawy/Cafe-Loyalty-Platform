@@ -5,6 +5,7 @@ import React, {
   useCallback,
   useContext,
   useEffect,
+  useRef,
   useState,
 } from 'react';
 import {
@@ -49,13 +50,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [activeTenantId, setActiveTenantIdState] = useState<string | null>(null);
   const [cafes, setCafes] = useState<CafeItem[]>([]);
   const [activeCafeId, setActiveCafeIdState] = useState<string | null>(null);
+  const cafeLoadSeqRef = useRef(0);
 
   const loadCafesForTenant = useCallback(async (tenantId: string) => {
+    const seq = ++cafeLoadSeqRef.current;
     try {
       const res = await apiRequest<PaginatedResponse<CafeItem>>(
         '/cafes?limit=50',
         { tenantId },
       );
+      if (seq !== cafeLoadSeqRef.current) return;
       setCafes(res.data);
       const savedCafe = localStorage.getItem('cl_active_cafe_id');
       const matched = res.data.find((c) => c.id === savedCafe) ?? res.data[0];
@@ -66,6 +70,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setActiveCafeIdState(null);
       }
     } catch {
+      if (seq !== cafeLoadSeqRef.current) return;
       setCafes([]);
       setActiveCafeIdState(null);
     }
@@ -159,6 +164,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore logout error — always clear local session state
     } finally {
+      cafeLoadSeqRef.current++;
       clearStoredSession();
       setUser(null);
       setActiveTenantIdState(null);

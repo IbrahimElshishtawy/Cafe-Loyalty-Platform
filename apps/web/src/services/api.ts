@@ -73,7 +73,7 @@ export function formatApiError(
       );
     }
     if (err.statusCode === 401) {
-      return t(
+      return err.message || t(
         'انتهت جلستك. يرجى تسجيل الدخول مرة أخرى.',
         'Your session has expired. Please sign in again.',
       );

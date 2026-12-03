@@ -29,6 +29,8 @@ export default function QrManagementPage() {
   const [actionLoading, setActionLoading] = useState(false);
   const branchReqSeqRef = useRef(0);
   const qrReqSeqRef = useRef(0);
+  const branchAbortRef = useRef<AbortController | null>(null);
+  const qrAbortRef = useRef<AbortController | null>(null);
 
   const canManage =
     activeTenant?.role === 'OWNER' || activeTenant?.role === 'MANAGER';
@@ -43,12 +45,14 @@ export default function QrManagementPage() {
       return;
     }
 
+    branchAbortRef.current?.abort();
+    qrAbortRef.current?.abort();
     const seq = ++branchReqSeqRef.current;
     const controller = new AbortController();
+    branchAbortRef.current = controller;
     setLoading(true);
     setPageError(null);
     setBranches([]);
-    setSelectedBranchId('');
     setQrData(null);
 
     try {
@@ -58,13 +62,20 @@ export default function QrManagementPage() {
       );
       if (seq !== branchReqSeqRef.current) return;
       setBranches(res.data);
-      const preferred =
-        activeTenant?.branchId &&
-        res.data.some((b) => b.id === activeTenant.branchId)
-          ? activeTenant.branchId
-          : res.data[0]?.id ?? '';
-      setSelectedBranchId(preferred);
-      if (!preferred) setLoading(false);
+      let nextBranchId = '';
+      setSelectedBranchId((prev) => {
+        if (prev && res.data.some((b) => b.id === prev)) {
+          nextBranchId = prev;
+          return prev;
+        }
+        nextBranchId =
+          activeTenant?.branchId &&
+          res.data.some((b) => b.id === activeTenant.branchId)
+            ? activeTenant.branchId
+            : res.data[0]?.id ?? '';
+        return nextBranchId;
+      });
+      if (!nextBranchId) setLoading(false);
     } catch (err) {
       if (isAbortError(err) || seq !== branchReqSeqRef.current) return;
       setBranches([]);
@@ -77,10 +88,17 @@ export default function QrManagementPage() {
 
   useEffect(() => {
     loadBranches();
+    return () => {
+      branchAbortRef.current?.abort();
+      qrAbortRef.current?.abort();
+    };
   }, [loadBranches]);
 
   const fetchBranchQr = useCallback(
     async (branchId: string) => {
+      qrAbortRef.current?.abort();
+      const controller = new AbortController();
+      qrAbortRef.current = controller;
       const seq = ++qrReqSeqRef.current;
       setLoading(true);
       setPageError(null);
@@ -88,6 +106,7 @@ export default function QrManagementPage() {
       try {
         const data = await apiRequest<BranchQrResponse>(
           `/qr/branches/${branchId}`,
+          { signal: controller.signal },
         );
         if (seq !== qrReqSeqRef.current) return;
         setQrData(data);
@@ -108,6 +127,9 @@ export default function QrManagementPage() {
     if (selectedBranchId) {
       fetchBranchQr(selectedBranchId);
     }
+    return () => {
+      qrAbortRef.current?.abort();
+    };
   }, [selectedBranchId, fetchBranchQr]);
 
   const handleReissue = async () => {

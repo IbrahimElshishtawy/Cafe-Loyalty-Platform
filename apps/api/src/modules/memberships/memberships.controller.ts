@@ -123,10 +123,13 @@ export class MembershipsController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('membershipId', ParseUUIDPipe) membershipId: string,
     @Body() dto: UpdateMembershipStatusDto,
+    @Req() req: any,
   ) {
     return this.membershipsService.updateStatus(
       tenantId,
-      user.id,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
       membershipId,
       dto,
     );

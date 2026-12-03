@@ -7,7 +7,7 @@ import { Coffee } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
-import { apiRequest } from '@/services/api';
+import { apiRequest, formatApiError } from '@/services/api';
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -55,11 +55,7 @@ export default function RegisterPage() {
       await refreshSession();
       router.push('/dashboard');
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : t('فشل إنشاء الحساب', 'Registration failed'),
-      );
+      setError(formatApiError(err, t));
     } finally {
       setSubmitting(false);
     }

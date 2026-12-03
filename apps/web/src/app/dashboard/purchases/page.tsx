@@ -111,6 +111,11 @@ export default function PurchasesPage() {
   }, [activeCafe, statusFilter, activeTenant?.branchId, t]);
 
   useEffect(() => {
+    setPosOpen(false);
+    setRefundTarget(null);
+  }, [activeCafe?.id]);
+
+  useEffect(() => {
     loadData();
     return () => {
       abortRef.current?.abort();

@@ -148,6 +148,14 @@ export default function LoyaltyAndRewardsPage() {
   }, [activeCafe, activeTenant?.branchId, t]);
 
   useEffect(() => {
+    setProgModalOpen(false);
+    setRewardModalOpen(false);
+    setEditingReward(null);
+    setToggleRewardTarget(null);
+    setRedeemTarget(null);
+  }, [activeCafe?.id]);
+
+  useEffect(() => {
     loadData();
     return () => {
       abortRef.current?.abort();
@@ -211,7 +219,7 @@ export default function LoyaltyAndRewardsPage() {
       setProgModalOpen(false);
       await loadData();
     } catch (err) {
-      setProgError(err instanceof Error ? err.message : 'Failed to save program');
+      setProgError(formatApiError(err, t));
     } finally {
       setProgSaving(false);
     }

@@ -7,6 +7,7 @@ import {
   IsString,
   IsUUID,
   Matches,
+  ValidateIf,
 } from 'class-validator';
 
 export class CreateTenantDto {
@@ -41,10 +42,11 @@ export class AddTenantMemberDto {
   @IsEnum(TenantRole)
   role: TenantRole;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
   @IsOptional()
+  @ValidateIf((o) => o.branchId !== null)
   @IsUUID()
-  branchId?: string;
+  branchId?: string | null;
 }
 
 export class UpdateTenantMemberDto {
@@ -58,8 +60,9 @@ export class UpdateTenantMemberDto {
   @IsEnum(TenantMemberStatus)
   status?: TenantMemberStatus;
 
-  @ApiPropertyOptional({ format: 'uuid' })
+  @ApiPropertyOptional({ format: 'uuid', nullable: true })
   @IsOptional()
+  @ValidateIf((o) => o.branchId !== null)
   @IsUUID()
-  branchId?: string;
+  branchId?: string | null;
 }

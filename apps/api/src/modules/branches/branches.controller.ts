@@ -7,6 +7,7 @@ import {
   Patch,
   Post,
   Query,
+  Req,
   UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiTags } from '@nestjs/swagger';
@@ -66,7 +67,15 @@ export class BranchesController {
     @CurrentUser() user: AuthenticatedUser,
     @Param('branchId', ParseUUIDPipe) branchId: string,
     @Body() dto: UpdateBranchDto,
+    @Req() req: any,
   ) {
-    return this.branchesService.update(tenantId, user.id, branchId, dto);
+    return this.branchesService.update(
+      tenantId,
+      user,
+      req.tenantRole,
+      req.staffBranchId,
+      branchId,
+      dto,
+    );
   }
 }

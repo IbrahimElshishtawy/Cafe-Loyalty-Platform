@@ -66,7 +66,6 @@ export default function CustomersPage() {
     setLoading(true);
     setPageError(null);
     setMembers([]);
-    setSelected(null);
 
     try {
       const params = new URLSearchParams({
@@ -94,6 +93,12 @@ export default function CustomersPage() {
       }
     }
   }, [activeCafe, page, search, statusFilter, t]);
+
+  useEffect(() => {
+    setSelected(null);
+    setLoyaltyStatus(null);
+    setDrawerError(null);
+  }, [activeCafe?.id]);
 
   useEffect(() => {
     fetchMembers();
@@ -130,7 +135,7 @@ export default function CustomersPage() {
         `/memberships/${selected.id}/status`,
         { method: 'PATCH', body: { status: newStatus } },
       );
-      setSelected({ ...selected, status: updated.status });
+      setSelected((prev) => (prev ? { ...prev, status: updated.status } : null));
       setPendingStatusAction(null);
       await fetchMembers();
     } catch (err) {

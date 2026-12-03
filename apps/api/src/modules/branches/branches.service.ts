@@ -3,11 +3,14 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { TenantRole } from '@prisma/client';
+import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
 import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
+import { StaffAuthorizationService } from '../../common/services/staff-authorization.service';
 import { AuditService } from '../audit/audit.service';
 import { CreateBranchDto, UpdateBranchDto } from './dto/branch.dto';
 
@@ -15,6 +18,7 @@ import { CreateBranchDto, UpdateBranchDto } from './dto/branch.dto';
 export class BranchesService {
   constructor(
     private readonly prisma: PrismaService,
+    private readonly staffAuth: StaffAuthorizationService,
     private readonly auditService: AuditService,
   ) {}
 
@@ -100,17 +104,20 @@ export class BranchesService {
 
   async update(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     branchId: string,
     dto: UpdateBranchDto,
   ) {
-    const existing = await this.prisma.branch.findFirst({
-      where: { id: branchId, tenantId, deletedAt: null },
-    });
-
-    if (!existing) {
-      throw new NotFoundException('Branch not found');
-    }
+    const existing = await this.staffAuth.assertBranchAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      branchId,
+      { requireActive: false },
+    );
 
     const updated = await this.prisma.branch.update({
       where: { id: existing.id },
@@ -128,7 +135,7 @@ export class BranchesService {
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: 'BRANCH_UPDATED',
       entityType: 'Branch',
       entityId: updated.id,

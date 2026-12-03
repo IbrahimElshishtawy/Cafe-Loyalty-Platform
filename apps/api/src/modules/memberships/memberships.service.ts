@@ -339,7 +339,9 @@ export class MembershipsService {
 
   async updateStatus(
     tenantId: string,
-    actorId: string,
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    staffBranchId: string | null | undefined,
     membershipId: string,
     dto: UpdateMembershipStatusDto,
   ) {
@@ -349,6 +351,14 @@ export class MembershipsService {
     if (!existing) {
       throw new NotFoundException('Membership not found');
     }
+
+    await this.staffAuth.assertCafeAccess(
+      actor,
+      tenantId,
+      staffRole,
+      staffBranchId,
+      existing.cafeId,
+    );
 
     const updated = await this.prisma.membership.update({
       where: { id: existing.id },
@@ -361,7 +371,7 @@ export class MembershipsService {
 
     await this.auditService.log({
       tenantId,
-      actorId,
+      actorId: actor.id,
       action: 'MEMBERSHIP_STATUS_UPDATED',
       entityType: 'Membership',
       entityId: updated.id,

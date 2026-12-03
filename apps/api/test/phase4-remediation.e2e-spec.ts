@@ -340,7 +340,7 @@ describe('Phase 4.2 Remediation — SEC-01 (QR Branch Auth) & SEC-02 (Membership
     });
   });
 
-  describe('RBAC: Manager cannot assign OWNER role', () => {
+  describe('RBAC: Manager cannot assign OWNER role & scoped mutations', () => {
     it('rejects MANAGER attempting to add OWNER staff (403)', async () => {
       await request(app.getHttpServer())
         .post(`/api/v1/tenants/${tenantAId}/members`)
@@ -348,6 +348,85 @@ describe('Phase 4.2 Remediation — SEC-01 (QR Branch Auth) & SEC-02 (Membership
         .set('X-Tenant-Id', tenantAId)
         .send({ identifier: ownerBEmail, role: 'OWNER' })
         .expect(403);
+    });
+
+    it('denies branch-assigned MANAGER from updating membership status in another cafe (403) and allows own cafe (200)', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/memberships/${membershipA2Id}/status`)
+        .set('Authorization', `Bearer ${mgrBranch1Token}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ status: 'SUSPENDED' })
+        .expect(403);
+
+      const ok = await request(app.getHttpServer())
+        .patch(`/api/v1/memberships/${membershipA1Id}/status`)
+        .set('Authorization', `Bearer ${mgrBranch1Token}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ status: 'SUSPENDED' })
+        .expect(200);
+      expect(ok.body.status).toBe('SUSPENDED');
+
+      await request(app.getHttpServer())
+        .patch(`/api/v1/memberships/${membershipA1Id}/status`)
+        .set('Authorization', `Bearer ${mgrBranch1Token}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ status: 'ACTIVE' })
+        .expect(200);
+    });
+
+    it('denies branch-assigned MANAGER from updating another branch (403) and allows own branch (200)', async () => {
+      await request(app.getHttpServer())
+        .patch(`/api/v1/branches/${branchA1_2Id}`)
+        .set('Authorization', `Bearer ${mgrBranch1Token}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ name: 'Hijacked Branch' })
+        .expect(403);
+
+      const ok = await request(app.getHttpServer())
+        .patch(`/api/v1/branches/${branchA1_1Id}`)
+        .set('Authorization', `Bearer ${mgrBranch1Token}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ geofenceRadius: 250 })
+        .expect(200);
+      expect(ok.body.geofenceRadius).toBe(250);
+    });
+
+    it('allows OWNER to update staff role/status and clear branchId to null, while denying MANAGER (403)', async () => {
+      const membersRes = await request(app.getHttpServer())
+        .get(`/api/v1/tenants/${tenantAId}/members?limit=50`)
+        .set('Authorization', `Bearer ${ownerAToken}`)
+        .set('X-Tenant-Id', tenantAId)
+        .expect(200);
+
+      const mgrBranchMember = membersRes.body.data.find(
+        (m: any) => m.user.email === mgrBranch1Email.toLowerCase(),
+      );
+      expect(mgrBranchMember).toBeDefined();
+
+      // MANAGER cannot PATCH tenant members
+      await request(app.getHttpServer())
+        .patch(`/api/v1/tenants/${tenantAId}/members/${mgrBranchMember.id}`)
+        .set('Authorization', `Bearer ${mgrTenantWideToken}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ status: 'SUSPENDED' })
+        .expect(403);
+
+      // OWNER can clear branchId to null and restore it
+      const cleared = await request(app.getHttpServer())
+        .patch(`/api/v1/tenants/${tenantAId}/members/${mgrBranchMember.id}`)
+        .set('Authorization', `Bearer ${ownerAToken}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ branchId: null })
+        .expect(200);
+      expect(cleared.body.branchId).toBeNull();
+
+      const restored = await request(app.getHttpServer())
+        .patch(`/api/v1/tenants/${tenantAId}/members/${mgrBranchMember.id}`)
+        .set('Authorization', `Bearer ${ownerAToken}`)
+        .set('X-Tenant-Id', tenantAId)
+        .send({ branchId: branchA1_1Id })
+        .expect(200);
+      expect(restored.body.branchId).toBe(branchA1_1Id);
     });
   });
 
