@@ -338,23 +338,28 @@ describe('Phase 5: Platform Admin & Cafe Dashboard APIs (E2E)', () => {
   });
 
   afterAll(async () => {
-    if (createdTenantIds.length > 0) {
-      await prisma.auditLog.deleteMany({
-        where: { tenantId: { in: createdTenantIds } },
-      });
-      await prisma.tenant.deleteMany({
-        where: { id: { in: createdTenantIds } },
-      });
+    try {
+      if (prisma && createdTenantIds.length > 0) {
+        await prisma.auditLog.deleteMany({
+          where: { tenantId: { in: createdTenantIds } },
+        });
+        await prisma.tenant.deleteMany({
+          where: { id: { in: createdTenantIds } },
+        });
+      }
+      if (prisma && createdUserIds.length > 0) {
+        await prisma.auditLog.deleteMany({
+          where: { actorId: { in: createdUserIds } },
+        });
+        await prisma.user.deleteMany({
+          where: { id: { in: createdUserIds } },
+        });
+      }
+    } finally {
+      if (app) {
+        await app.close();
+      }
     }
-    if (createdUserIds.length > 0) {
-      await prisma.auditLog.deleteMany({
-        where: { actorId: { in: createdUserIds } },
-      });
-      await prisma.user.deleteMany({
-        where: { id: { in: createdUserIds } },
-      });
-    }
-    await app.close();
   });
 
   // ==========================================================================

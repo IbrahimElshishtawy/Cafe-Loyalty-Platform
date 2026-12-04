@@ -3,6 +3,7 @@ import {
   MAX_ANALYTICS_RANGE_DAYS,
   localMidnightToUtc,
   resolveAnalyticsDateRange,
+  resolveFilterDateRange,
   validateTimezone,
 } from './date-range.util';
 
@@ -79,5 +80,71 @@ describe('DateRangeUtil', () => {
         to: '2026-12-31',
       }),
     ).toThrow(`Date range cannot exceed ${MAX_ANALYTICS_RANGE_DAYS} days`);
+  });
+
+  describe('resolveFilterDateRange (A5-003)', () => {
+    it('returns null when neither from nor to is provided (while still validating timezone)', () => {
+      expect(resolveFilterDateRange({})).toBeNull();
+      expect(resolveFilterDateRange({ timezone: 'Africa/Cairo' })).toBeNull();
+      expect(() =>
+        resolveFilterDateRange({ timezone: 'Invalid/Zone' }),
+      ).toThrow(BadRequestException);
+    });
+
+    it('uses half-open [startUtc, nextDayMidnightUtc) for date-only bounds in UTC', () => {
+      const res = resolveFilterDateRange({
+        from: '2026-01-15',
+        to: '2026-01-15',
+        timezone: 'UTC',
+      });
+      expect(res).not.toBeNull();
+      expect(res!.endExclusive).toBe(true);
+      expect(res!.filter.gte?.toISOString()).toBe('2026-01-15T00:00:00.000Z');
+      expect(res!.filter.lt?.toISOString()).toBe('2026-01-16T00:00:00.000Z');
+      expect(res!.filter.lte).toBeUndefined();
+    });
+
+    it('converts date-only bounds accurately for Africa/Cairo (UTC+2 in January)', () => {
+      const res = resolveFilterDateRange({
+        from: '2026-01-15',
+        to: '2026-01-15',
+        timezone: 'Africa/Cairo',
+      });
+      expect(res!.filter.gte?.toISOString()).toBe('2026-01-14T22:00:00.000Z');
+      expect(res!.filter.lt?.toISOString()).toBe('2026-01-15T22:00:00.000Z');
+    });
+
+    it('preserves exact inclusive lte for full ISO-8601 timestamps', () => {
+      const res = resolveFilterDateRange({
+        from: '2026-01-15T08:00:00.000Z',
+        to: '2026-01-15T18:30:00.000Z',
+      });
+      expect(res!.endExclusive).toBe(false);
+      expect(res!.filter.gte?.toISOString()).toBe('2026-01-15T08:00:00.000Z');
+      expect(res!.filter.lte?.toISOString()).toBe('2026-01-15T18:30:00.000Z');
+      expect(res!.filter.lt).toBeUndefined();
+    });
+
+    it('rejects malformed dates, impossible calendar dates, reversed ranges, and excessive spans', () => {
+      expect(() =>
+        resolveFilterDateRange({ from: 'not-a-date' }),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        resolveFilterDateRange({ from: '2026-02-30' }),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        resolveFilterDateRange({ to: '2026-02-30T10:00:00Z' }),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        resolveFilterDateRange({ from: '2026-01-20', to: '2026-01-15' }),
+      ).toThrow(BadRequestException);
+
+      expect(() =>
+        resolveFilterDateRange({ from: '2025-01-01', to: '2026-12-31' }),
+      ).toThrow(BadRequestException);
+    });
   });
 });

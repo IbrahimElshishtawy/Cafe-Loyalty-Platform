@@ -34,6 +34,19 @@ describe('AuditService & Metadata Sanitization', () => {
     expect(sanitized.nested.safeCount).toBe(42);
   });
 
+  it('handles circular references safely while redacting nested secrets', () => {
+    const circular: Record<string, any> = {
+      reason: 'Failure test',
+      apiKey: 'secret-key',
+    };
+    circular.self = circular;
+
+    const sanitized = sanitizeAuditMetadata(circular) as Record<string, any>;
+    expect(sanitized.reason).toBe('Failure test');
+    expect(sanitized.apiKey).toBe('[REDACTED]');
+    expect(sanitized.self).toBe('[CIRCULAR]');
+  });
+
   it('persists actorRole, status, and sanitized metadata via log and logInTx', async () => {
     mockPrisma.auditLog.create.mockResolvedValue({ id: 'log-1' });
 
