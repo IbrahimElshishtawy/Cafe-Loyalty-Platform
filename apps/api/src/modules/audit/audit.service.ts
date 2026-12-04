@@ -22,6 +22,7 @@ const SENSITIVE_KEY_PATTERN =
 export function sanitizeAuditMetadata(
   value: unknown,
   depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
 ): Prisma.InputJsonValue | undefined {
   if (value === undefined || value === null) {
     return undefined;
@@ -39,10 +40,16 @@ export function sanitizeAuditMetadata(
   if (value instanceof Date) {
     return value.toISOString();
   }
+  if (typeof value === 'object') {
+    if (seen.has(value)) {
+      return '[CIRCULAR]';
+    }
+    seen.add(value);
+  }
   if (Array.isArray(value)) {
     return value
       .slice(0, 50)
-      .map((item) => sanitizeAuditMetadata(item, depth + 1) ?? null);
+      .map((item) => sanitizeAuditMetadata(item, depth + 1, seen) ?? null);
   }
   if (typeof value === 'object') {
     const result: Record<string, Prisma.InputJsonValue> = {};
@@ -51,7 +58,7 @@ export function sanitizeAuditMetadata(
         result[key] = '[REDACTED]';
         continue;
       }
-      const sanitized = sanitizeAuditMetadata(val, depth + 1);
+      const sanitized = sanitizeAuditMetadata(val, depth + 1, seen);
       if (sanitized !== undefined) {
         result[key] = sanitized;
       }

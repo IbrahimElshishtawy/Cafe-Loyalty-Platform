@@ -31,6 +31,7 @@ import { PaginationQueryDto } from '../../common/dto/pagination.dto';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import {
+  GetTenantDetailsQueryDto,
   ListPlatformAuditLogsQueryDto,
   ListPlatformBranchesQueryDto,
   ListPlatformCafesQueryDto,
@@ -80,11 +81,14 @@ export class PlatformAdminController {
 
   @Get('tenants/:tenantId')
   @RequirePermissions(Permission.PLATFORM_TENANTS_READ)
-  @ApiOperation({ summary: 'Get detailed tenant view including owners, cafes, branches, and stats' })
+  @ApiOperation({ summary: 'Get detailed tenant view including owners, bounded cafes/branches pages, and stats' })
   @ApiResponse({ status: 200, description: 'Tenant details' })
   @ApiResponse({ status: 404, description: 'Tenant not found' })
-  getTenantDetails(@Param('tenantId', ParseUUIDPipe) tenantId: string) {
-    return this.platformAdminService.getTenantDetails(tenantId);
+  getTenantDetails(
+    @Param('tenantId', ParseUUIDPipe) tenantId: string,
+    @Query() query: GetTenantDetailsQueryDto,
+  ) {
+    return this.platformAdminService.getTenantDetails(tenantId, query);
   }
 
   @Patch('tenants/:tenantId')

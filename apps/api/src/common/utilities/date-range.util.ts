@@ -5,6 +5,21 @@ export type AnalyticsGranularity = 'day' | 'week' | 'month';
 
 export const MAX_ANALYTICS_RANGE_DAYS = 366;
 const ISO_DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_TIMESTAMP =
+  /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+
+export interface ResolvedFilterDateRange {
+  timezone: string;
+  /** Prisma-compatible DateTimeFilter (half-open [gte, lt) for date-only `to`, inclusive lte for timestamps) */
+  filter: {
+    gte?: Date;
+    lt?: Date;
+    lte?: Date;
+  };
+  startUtc?: Date;
+  endUtc?: Date;
+  endExclusive: boolean;
+}
 
 export interface ResolvedDateRange {
   period: AnalyticsPeriod;
@@ -121,16 +136,149 @@ export function diffCalendarDays(fromDate: string, toDate: string): number {
   return Math.round((end - start) / 86_400_000);
 }
 
-function normalizeDateInput(input: string, timezone: string): string {
-  const trimmed = input.trim();
-  if (ISO_DATE_ONLY.test(trimmed)) {
-    return trimmed;
+function assertValidCalendarDate(dateStr: string): [number, number, number] {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (!y || !m || !d || m < 1 || m > 12 || d < 1 || d > 31) {
+    throw new BadRequestException(`Invalid calendar date: ${dateStr}`);
   }
+  const verify = new Date(Date.UTC(y, m - 1, d));
+  if (
+    verify.getUTCFullYear() !== y ||
+    verify.getUTCMonth() !== m - 1 ||
+    verify.getUTCDate() !== d
+  ) {
+    throw new BadRequestException(`Invalid calendar date: ${dateStr}`);
+  }
+  return [y, m, d];
+}
+
+function parseStrictIsoTimestamp(input: string): Date {
+  const trimmed = input.trim();
+  const match = ISO_TIMESTAMP.exec(trimmed);
+  if (!match) {
+    throw new BadRequestException(`Invalid date format: ${input}`);
+  }
+  assertValidCalendarDate(`${match[1]}-${match[2]}-${match[3]}`);
   const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) {
     throw new BadRequestException(`Invalid date format: ${input}`);
   }
+  return parsed;
+}
+
+function normalizeDateInput(input: string, timezone: string): string {
+  const trimmed = input.trim();
+  if (ISO_DATE_ONLY.test(trimmed)) {
+    assertValidCalendarDate(trimmed);
+    return trimmed;
+  }
+  const parsed = parseStrictIsoTimestamp(trimmed);
   return formatDateInTimezone(parsed, timezone);
+}
+
+/**
+ * Resolves optional `from` / `to` filter parameters (date-only YYYY-MM-DD or ISO-8601 timestamps)
+ * into a validated UTC Prisma DateTimeFilter.
+ *
+ * - Date-only `from` resolves to local midnight [startUtc, ...).
+ * - Date-only `to` resolves to next-day local midnight (..., endUtc) so the entire final day is included.
+ * - Full ISO-8601 timestamps preserve exact instant bounds (gte / lte).
+ * - Rejects malformed dates, invalid calendar dates, invalid timezones, reversed ranges, and excessive spans.
+ */
+export function resolveFilterDateRange(params: {
+  from?: string;
+  to?: string;
+  timezone?: string;
+  maxRangeDays?: number;
+}): ResolvedFilterDateRange | null {
+  const timezone = validateTimezone(params.timezone);
+  const rawFrom = params.from?.trim();
+  const rawTo = params.to?.trim();
+
+  if (!rawFrom && !rawTo) {
+    return null;
+  }
+
+  let startUtc: Date | undefined;
+  let endUtc: Date | undefined;
+  let endExclusive = false;
+  let fromDateOnly: string | undefined;
+  let toDateOnly: string | undefined;
+
+  if (rawFrom) {
+    if (ISO_DATE_ONLY.test(rawFrom)) {
+      startUtc = localMidnightToUtc(rawFrom, timezone);
+      fromDateOnly = rawFrom;
+    } else {
+      startUtc = parseStrictIsoTimestamp(rawFrom);
+    }
+  }
+
+  if (rawTo) {
+    if (ISO_DATE_ONLY.test(rawTo)) {
+      // Validate calendar date before adding 1 day
+      localMidnightToUtc(rawTo, timezone);
+      endUtc = localMidnightToUtc(addCalendarDays(rawTo, 1), timezone);
+      endExclusive = true;
+      toDateOnly = rawTo;
+    } else {
+      endUtc = parseStrictIsoTimestamp(rawTo);
+      endExclusive = false;
+    }
+  }
+
+  const maxRangeDays = params.maxRangeDays ?? MAX_ANALYTICS_RANGE_DAYS;
+
+  if (startUtc && endUtc) {
+    if (fromDateOnly && toDateOnly) {
+      const spanDays = diffCalendarDays(fromDateOnly, toDateOnly) + 1;
+      if (spanDays <= 0) {
+        throw new BadRequestException(
+          '"from" date must be on or before "to" date',
+        );
+      }
+      if (spanDays > maxRangeDays) {
+        throw new BadRequestException(
+          `Date range cannot exceed ${maxRangeDays} days (requested ${spanDays} days)`,
+        );
+      }
+    } else {
+      const invalidOrder = endExclusive
+        ? startUtc.getTime() >= endUtc.getTime()
+        : startUtc.getTime() > endUtc.getTime();
+      if (invalidOrder) {
+        throw new BadRequestException(
+          '"from" date must be on or before "to" date',
+        );
+      }
+      const spanMs = endUtc.getTime() - startUtc.getTime();
+      if (spanMs > maxRangeDays * 86_400_000) {
+        throw new BadRequestException(
+          `Date range cannot exceed ${maxRangeDays} days`,
+        );
+      }
+    }
+  }
+
+  const filter: { gte?: Date; lt?: Date; lte?: Date } = {};
+  if (startUtc) {
+    filter.gte = startUtc;
+  }
+  if (endUtc) {
+    if (endExclusive) {
+      filter.lt = endUtc;
+    } else {
+      filter.lte = endUtc;
+    }
+  }
+
+  return {
+    timezone,
+    filter,
+    startUtc,
+    endUtc,
+    endExclusive,
+  };
 }
 
 /**

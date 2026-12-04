@@ -15,7 +15,13 @@ import { AuthorizationPolicyService } from '../../common/services/authorization-
 import {
   ResolvedDateRange,
   resolveAnalyticsDateRange,
+  resolveFilterDateRange,
 } from '../../common/utilities/date-range.util';
+import {
+  formatMoney,
+  fromMinorUnits,
+  toMinorUnits,
+} from '../../common/utilities/money.util';
 import { PrismaService } from '../../database/prisma.service';
 import {
   ManagerActivityQueryDto,
@@ -27,14 +33,6 @@ import {
   OwnerBranchesQueryDto,
   OwnerOverviewQueryDto,
 } from './dto/dashboard.dto';
-
-function formatDecimal(
-  value: Prisma.Decimal | number | string | null | undefined,
-): string {
-  if (value === null || value === undefined) return '0.00';
-  if (value instanceof Prisma.Decimal) return value.toFixed(2);
-  return Number(value).toFixed(2);
-}
 
 interface PurchaseTrendRow {
   bucket: string;
@@ -205,14 +203,14 @@ export class DashboardService {
         totalPointsRedeemed: Math.abs(pointsRedeemedAgg._sum.points ?? 0),
         totalActiveRewards,
         totalPurchases: purchasesAgg._count._all,
-        totalRevenue: formatDecimal(purchasesAgg._sum.amount),
+        totalRevenue: formatMoney(purchasesAgg._sum.amount),
         totalRefunds: refundsAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundsAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundsAgg._sum.amount),
       },
       recentActivity: recentAuditLogs,
       recentPurchases: recentPurchases.map((p) => ({
         ...p,
-        amount: formatDecimal(p.amount),
+        amount: formatMoney(p.amount),
       })),
     };
   }
@@ -432,7 +430,7 @@ export class DashboardService {
       }
       byCashier.set(row.cashierId, {
         purchasesCount: row._count._all,
-        revenue: formatDecimal(row._sum.amount),
+        revenue: formatMoney(row._sum.amount),
       });
     }
 
@@ -453,10 +451,10 @@ export class DashboardService {
         createdAt: b.createdAt,
         statistics: {
           totalPurchases: comp?._count._all ?? 0,
-          totalRevenue: formatDecimal(comp?._sum.amount),
+          totalRevenue: formatMoney(comp?._sum.amount),
           totalPointsEarned: comp?._sum.pointsEarned ?? 0,
           totalRefunds: ref?._count._all ?? 0,
-          totalRefundedAmount: formatDecimal(ref?._sum.amount),
+          totalRefundedAmount: formatMoney(ref?._sum.amount),
           confirmedVisits: visitsMap.get(b.id) ?? 0,
           totalRedemptions: red?._count._all ?? 0,
           totalPointsRedeemedAtBranch: red?._sum.pointsSpent ?? 0,
@@ -590,10 +588,10 @@ export class DashboardService {
         : null,
       statistics: {
         totalPurchases: completedAgg._count._all,
-        totalRevenue: formatDecimal(completedAgg._sum.amount),
+        totalRevenue: formatMoney(completedAgg._sum.amount),
         totalPointsEarned: completedAgg._sum.pointsEarned ?? 0,
         totalRefunds: refundAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundAgg._sum.amount),
         confirmedVisits,
         totalRedemptions: redemptionsAgg._count._all,
         totalPointsRedeemed: redemptionsAgg._sum.pointsSpent ?? 0,
@@ -601,7 +599,7 @@ export class DashboardService {
       cashierPerformance,
       recentPurchases: recentPurchases.map((p) => ({
         ...p,
-        amount: formatDecimal(p.amount),
+        amount: formatMoney(p.amount),
       })),
     };
   }
@@ -611,14 +609,16 @@ export class DashboardService {
   // ==========================================================================
 
   async getOwnerActivity(tenantId: string, query: OwnerActivityQueryDto) {
-    const createdAtFilter: Prisma.DateTimeFilter = {};
-    if (query.from) createdAtFilter.gte = new Date(query.from);
-    if (query.to) createdAtFilter.lte = new Date(query.to);
+    const dateRange = resolveFilterDateRange({
+      from: query.from,
+      to: query.to,
+      timezone: query.timezone,
+    });
 
     const where: Prisma.AuditLogWhereInput = {
       tenantId,
       ...(query.action ? { action: query.action.trim() } : {}),
-      ...(query.from || query.to ? { createdAt: createdAtFilter } : {}),
+      ...(dateRange ? { createdAt: dateRange.filter } : {}),
     };
 
     const [logs, total] = await Promise.all([
@@ -787,10 +787,10 @@ export class DashboardService {
       branch: branchInfo,
       statistics: {
         totalPurchases: completedAgg._count._all,
-        totalRevenue: formatDecimal(completedAgg._sum.amount),
+        totalRevenue: formatMoney(completedAgg._sum.amount),
         totalPointsEarned: completedAgg._sum.pointsEarned ?? 0,
         totalRefunds: refundAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundAgg._sum.amount),
         confirmedVisits,
         branchJoinedCustomers: activeCustomersCount,
         totalRedemptions: redemptionsAgg._count._all,
@@ -803,7 +803,7 @@ export class DashboardService {
       cashierActivity,
       recentPurchases: recentPurchases.map((p) => ({
         ...p,
-        amount: formatDecimal(p.amount),
+        amount: formatMoney(p.amount),
       })),
     };
   }
@@ -880,14 +880,16 @@ export class DashboardService {
       query.branchId,
     );
 
-    const createdAtFilter: Prisma.DateTimeFilter = {};
-    if (query.from) createdAtFilter.gte = new Date(query.from);
-    if (query.to) createdAtFilter.lte = new Date(query.to);
+    const dateRange = resolveFilterDateRange({
+      from: query.from,
+      to: query.to,
+      timezone: query.timezone,
+    });
 
     const where: Prisma.PurchaseWhereInput = {
       tenantId,
       ...(scope.branchId ? { branchId: scope.branchId } : {}),
-      ...(query.from || query.to ? { createdAt: createdAtFilter } : {}),
+      ...(dateRange ? { createdAt: dateRange.filter } : {}),
     };
 
     const [purchases, total] = await Promise.all([
@@ -919,7 +921,7 @@ export class DashboardService {
       type: p.status === PurchaseStatus.REFUNDED ? 'PURCHASE_REFUNDED' : 'PURCHASE_COMPLETED',
       branchId: p.branchId,
       branchName: p.branch.name,
-      amount: formatDecimal(p.amount),
+      amount: formatMoney(p.amount),
       currency: p.currency,
       pointsEarned: p.pointsEarned,
       status: p.status,
@@ -946,15 +948,12 @@ export class DashboardService {
     const branchSql = scope.branchId
       ? Prisma.sql`AND branch_id = ${scope.branchId}::uuid`
       : Prisma.empty;
-    const branchJoinSql = scope.branchId
-      ? Prisma.sql`AND p.branch_id = ${scope.branchId}::uuid`
-      : Prisma.empty;
 
     const [purchaseRows, customerRows, pointsRows, redemptionRows] =
       await Promise.all([
         this.prisma.$queryRaw<PurchaseTrendRow[]>(Prisma.sql`
           SELECT
-            to_char(date_trunc(${range.granularity}, created_at AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
+            to_char(date_trunc(${range.granularity}, (created_at AT TIME ZONE 'UTC') AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
             COUNT(*) FILTER (WHERE status = 'COMPLETED')::bigint AS completed_count,
             COUNT(*) FILTER (WHERE status = 'REFUNDED')::bigint AS refunded_count,
             COALESCE(SUM(amount) FILTER (WHERE status = 'COMPLETED'), 0) AS revenue,
@@ -971,7 +970,7 @@ export class DashboardService {
         `),
         this.prisma.$queryRaw<CustomerGrowthRow[]>(Prisma.sql`
           SELECT
-            to_char(date_trunc(${range.granularity}, joined_at AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
+            to_char(date_trunc(${range.granularity}, (joined_at AT TIME ZONE 'UTC') AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
             COUNT(*)::bigint AS new_customers
           FROM memberships
           WHERE tenant_id = ${scope.tenantId}::uuid
@@ -985,7 +984,7 @@ export class DashboardService {
         scope.branchId
           ? this.prisma.$queryRaw<PointsTrendRow[]>(Prisma.sql`
               SELECT
-                to_char(date_trunc(${range.granularity}, lt.created_at AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
+                to_char(date_trunc(${range.granularity}, (lt.created_at AT TIME ZONE 'UTC') AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
                 COALESCE(SUM(lt.points) FILTER (WHERE lt.transaction_type = 'EARN'), 0)::bigint AS points_earned,
                 COALESCE(SUM(ABS(lt.points)) FILTER (WHERE lt.transaction_type = 'REDEEM'), 0)::bigint AS points_redeemed,
                 COALESCE(SUM(ABS(lt.points)) FILTER (WHERE lt.transaction_type = 'EXPIRE'), 0)::bigint AS points_expired,
@@ -1003,7 +1002,7 @@ export class DashboardService {
             `)
           : this.prisma.$queryRaw<PointsTrendRow[]>(Prisma.sql`
               SELECT
-                to_char(date_trunc(${range.granularity}, created_at AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
+                to_char(date_trunc(${range.granularity}, (created_at AT TIME ZONE 'UTC') AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
                 COALESCE(SUM(points) FILTER (WHERE transaction_type = 'EARN'), 0)::bigint AS points_earned,
                 COALESCE(SUM(ABS(points)) FILTER (WHERE transaction_type = 'REDEEM'), 0)::bigint AS points_redeemed,
                 COALESCE(SUM(ABS(points)) FILTER (WHERE transaction_type = 'EXPIRE'), 0)::bigint AS points_expired,
@@ -1018,7 +1017,7 @@ export class DashboardService {
             `),
         this.prisma.$queryRaw<RedemptionTrendRow[]>(Prisma.sql`
           SELECT
-            to_char(date_trunc(${range.granularity}, redeemed_at AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
+            to_char(date_trunc(${range.granularity}, (redeemed_at AT TIME ZONE 'UTC') AT TIME ZONE ${range.timezone}), 'YYYY-MM-DD') AS bucket,
             COUNT(*)::bigint AS redemptions_count,
             COALESCE(SUM(points_spent), 0)::bigint AS points_spent
           FROM reward_redemptions
@@ -1033,28 +1032,31 @@ export class DashboardService {
         `),
       ]);
 
-    // Ensure unused var does not linger
-    void branchJoinSql;
-
     let totalCompleted = 0;
     let totalRefunded = 0;
-    let totalRevenueCents = 0n;
-    let totalRefundedCents = 0n;
+    let totalRevenueMinor = 0n;
+    let totalRefundedMinor = 0n;
     const purchaseTrends = purchaseRows.map((r) => {
       const completed = Number(r.completed_count);
       const refunded = Number(r.refunded_count);
-      const revStr = formatDecimal(r.revenue);
-      const refStr = formatDecimal(r.refunded_amount);
+      const revMinor =
+        r.revenue !== null && r.revenue !== undefined
+          ? toMinorUnits(r.revenue)
+          : 0n;
+      const refMinor =
+        r.refunded_amount !== null && r.refunded_amount !== undefined
+          ? toMinorUnits(r.refunded_amount)
+          : 0n;
       totalCompleted += completed;
       totalRefunded += refunded;
-      totalRevenueCents += BigInt(Math.round(Number(revStr) * 100));
-      totalRefundedCents += BigInt(Math.round(Number(refStr) * 100));
+      totalRevenueMinor += revMinor;
+      totalRefundedMinor += refMinor;
       return {
         bucket: r.bucket,
         completedPurchases: completed,
         refundedPurchases: refunded,
-        revenue: revStr,
-        refundedAmount: refStr,
+        revenue: fromMinorUnits(revMinor),
+        refundedAmount: fromMinorUnits(refMinor),
         pointsEarned: Number(r.points_earned ?? 0n),
       };
     });
@@ -1093,18 +1095,12 @@ export class DashboardService {
       };
     });
 
-    const formatCents = (cents: bigint) => {
-      const neg = cents < 0n;
-      const abs = neg ? -cents : cents;
-      return `${neg ? '-' : ''}${abs / 100n}.${(abs % 100n).toString().padStart(2, '0')}`;
-    };
-
     return {
       summary: {
         completedPurchases: totalCompleted,
         refundedPurchases: totalRefunded,
-        totalRevenue: formatCents(totalRevenueCents),
-        totalRefundedAmount: formatCents(totalRefundedCents),
+        totalRevenue: fromMinorUnits(totalRevenueMinor),
+        totalRefundedAmount: fromMinorUnits(totalRefundedMinor),
         newCustomers: totalNewCustomers,
         pointsEarned: totalPointsEarned,
         pointsRedeemed: totalPointsRedeemed,
@@ -1204,7 +1200,7 @@ export class DashboardService {
       cafeName: b.cafe.name,
       status: b.status,
       completedPurchases: pMap.get(b.id)?._count._all ?? 0,
-      revenue: formatDecimal(pMap.get(b.id)?._sum.amount),
+      revenue: formatMoney(pMap.get(b.id)?._sum.amount),
       pointsEarned: pMap.get(b.id)?._sum.pointsEarned ?? 0,
       refunds: rMap.get(b.id) ?? 0,
       rewardRedemptions: redMap.get(b.id)?._count._all ?? 0,
@@ -1267,7 +1263,7 @@ export class DashboardService {
       cafeId: p.cafeId,
       cafeName: p.cafe.name,
       qualifyingPurchases: pMap.get(p.id)?._count._all ?? 0,
-      revenue: formatDecimal(pMap.get(p.id)?._sum.amount),
+      revenue: formatMoney(pMap.get(p.id)?._sum.amount),
       pointsEarned: pMap.get(p.id)?._sum.pointsEarned ?? 0,
     }));
   }
@@ -1360,7 +1356,7 @@ export class DashboardService {
       cashierId,
       fullName: userMap.get(cashierId) ?? 'Unknown Staff',
       purchasesProcessed: pMap.get(cashierId)?._count._all ?? 0,
-      revenueProcessed: formatDecimal(pMap.get(cashierId)?._sum.amount),
+      revenueProcessed: formatMoney(pMap.get(cashierId)?._sum.amount),
       redemptionsProcessed: rMap.get(cashierId) ?? 0,
       visitsConfirmed: vMap.get(cashierId) ?? 0,
     }));

@@ -33,6 +33,13 @@ export function fromMinorUnits(minor: bigint): string {
   return `${negative ? '-' : ''}${whole.toString()}.${frac}`;
 }
 
+export function formatMoney(
+  value: Prisma.Decimal | number | string | null | undefined,
+): string {
+  if (value === null || value === undefined) return '0.00';
+  return fromMinorUnits(toMinorUnits(value));
+}
+
 export function toPrismaDecimal(minor: bigint): Prisma.Decimal {
   return new Prisma.Decimal(fromMinorUnits(minor));
 }

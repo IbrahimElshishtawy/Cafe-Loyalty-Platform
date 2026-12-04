@@ -101,15 +101,21 @@ export class OwnerActivityQueryDto extends PaginationQueryDto {
   @MaxLength(100)
   action?: string;
 
-  @ApiPropertyOptional({ description: 'ISO 8601 start date' })
+  @ApiPropertyOptional({ description: 'ISO 8601 start date or YYYY-MM-DD' })
   @IsOptional()
   @IsDateString()
   from?: string;
 
-  @ApiPropertyOptional({ description: 'ISO 8601 end date' })
+  @ApiPropertyOptional({ description: 'ISO 8601 end date or YYYY-MM-DD (inclusive full day for date-only)' })
   @IsOptional()
   @IsDateString()
   to?: string;
+
+  @ApiPropertyOptional({ description: 'IANA timezone for date-only bounds (default UTC)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timezone?: string;
 }
 
 export class ManagerDashboardQueryDto extends DateRangeFilterDto {
@@ -135,13 +141,19 @@ export class ManagerActivityQueryDto extends PaginationQueryDto {
   @IsUUID()
   branchId?: string;
 
-  @ApiPropertyOptional({ description: 'ISO 8601 start date' })
+  @ApiPropertyOptional({ description: 'ISO 8601 start date or YYYY-MM-DD' })
   @IsOptional()
   @IsDateString()
   from?: string;
 
-  @ApiPropertyOptional({ description: 'ISO 8601 end date' })
+  @ApiPropertyOptional({ description: 'ISO 8601 end date or YYYY-MM-DD (inclusive full day for date-only)' })
   @IsOptional()
   @IsDateString()
   to?: string;
+
+  @ApiPropertyOptional({ description: 'IANA timezone for date-only bounds (default UTC)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timezone?: string;
 }

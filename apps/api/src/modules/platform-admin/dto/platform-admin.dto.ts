@@ -1,18 +1,67 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { BranchStatus, CafeStatus, TenantStatus } from '@prisma/client';
+import { Type } from 'class-transformer';
 import {
   IsDateString,
   IsEnum,
   IsIn,
+  IsInt,
   IsOptional,
   IsString,
   IsUrl,
   IsUUID,
   Matches,
+  Max,
   MaxLength,
+  Min,
   MinLength,
 } from 'class-validator';
 import { PaginationQueryDto } from '../../../common/dto/pagination.dto';
+
+export const TENANT_DETAILS_DEFAULT_LIMIT = 20;
+export const TENANT_DETAILS_MAX_LIMIT = 50;
+
+export class GetTenantDetailsQueryDto {
+  @ApiPropertyOptional({ default: 1, minimum: 1, description: 'Page number for nested cafes list' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  cafesPage = 1;
+
+  @ApiPropertyOptional({
+    default: TENANT_DETAILS_DEFAULT_LIMIT,
+    minimum: 1,
+    maximum: TENANT_DETAILS_MAX_LIMIT,
+    description: 'Page size for nested cafes list (max 50)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(TENANT_DETAILS_MAX_LIMIT)
+  cafesLimit = TENANT_DETAILS_DEFAULT_LIMIT;
+
+  @ApiPropertyOptional({ default: 1, minimum: 1, description: 'Page number for nested branches list' })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  branchesPage = 1;
+
+  @ApiPropertyOptional({
+    default: TENANT_DETAILS_DEFAULT_LIMIT,
+    minimum: 1,
+    maximum: TENANT_DETAILS_MAX_LIMIT,
+    description: 'Page size for nested branches list (max 50)',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  @Max(TENANT_DETAILS_MAX_LIMIT)
+  branchesLimit = TENANT_DETAILS_DEFAULT_LIMIT;
+}
 
 export class ListPlatformTenantsQueryDto extends PaginationQueryDto {
   @ApiPropertyOptional({ description: 'Search by tenant name, slug, or owner name/email' })
@@ -221,8 +270,14 @@ export class ListPlatformAuditLogsQueryDto extends PaginationQueryDto {
   @IsDateString()
   from?: string;
 
-  @ApiPropertyOptional({ description: 'ISO 8601 end timestamp or YYYY-MM-DD' })
+  @ApiPropertyOptional({ description: 'ISO 8601 end timestamp or YYYY-MM-DD (inclusive full day for date-only)' })
   @IsOptional()
   @IsDateString()
   to?: string;
+
+  @ApiPropertyOptional({ description: 'IANA timezone for date-only bounds (default UTC)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(64)
+  timezone?: string;
 }

@@ -24,9 +24,12 @@ import {
   PaginationQueryDto,
   buildPaginatedResult,
 } from '../../common/dto/pagination.dto';
+import { resolveFilterDateRange } from '../../common/utilities/date-range.util';
+import { formatMoney } from '../../common/utilities/money.util';
 import { PrismaService } from '../../database/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import {
+  GetTenantDetailsQueryDto,
   ListPlatformAuditLogsQueryDto,
   ListPlatformBranchesQueryDto,
   ListPlatformCafesQueryDto,
@@ -34,16 +37,12 @@ import {
   PlatformCreateTenantDto,
   PlatformUpdateCafeDto,
   PlatformUpdateTenantDto,
+  TENANT_DETAILS_DEFAULT_LIMIT,
+  TENANT_DETAILS_MAX_LIMIT,
   UpdateBranchStatusDto,
   UpdateCafeStatusDto,
   UpdateTenantStatusDto,
 } from './dto/platform-admin.dto';
-
-function formatDecimal(value: Prisma.Decimal | number | string | null | undefined): string {
-  if (value === null || value === undefined) return '0.00';
-  if (value instanceof Prisma.Decimal) return value.toFixed(2);
-  return Number(value).toFixed(2);
-}
 
 @Injectable()
 export class PlatformAdminService {
@@ -51,6 +50,32 @@ export class PlatformAdminService {
     private readonly prisma: PrismaService,
     private readonly auditService: AuditService,
   ) {}
+
+  private async logAdminFailure(params: {
+    tenantId?: string | null;
+    actor: AuthenticatedUser;
+    action: string;
+    entityType: string;
+    entityId?: string | null;
+    reason: string;
+    context?: Record<string, unknown>;
+    ipAddress?: string | null;
+  }): Promise<void> {
+    await this.auditService.log({
+      tenantId: params.tenantId ?? null,
+      actorId: params.actor.id,
+      actorRole: PlatformRole.SUPER_ADMIN,
+      action: params.action,
+      entityType: params.entityType,
+      entityId: params.entityId ?? null,
+      status: 'FAILURE',
+      metadata: {
+        failureReason: params.reason,
+        ...(params.context ?? {}),
+      } as Prisma.InputJsonValue,
+      ipAddress: params.ipAddress ?? null,
+    });
+  }
 
   // ==========================================================================
   // 1. Tenant Management
@@ -162,7 +187,35 @@ export class PlatformAdminService {
     return buildPaginatedResult(data, total, query.page, query.limit);
   }
 
-  async getTenantDetails(tenantId: string) {
+  async getTenantDetails(
+    tenantId: string,
+    query?: Partial<GetTenantDetailsQueryDto>,
+  ) {
+    const cafesPage = query?.cafesPage ?? 1;
+    const cafesLimit = query?.cafesLimit ?? TENANT_DETAILS_DEFAULT_LIMIT;
+    const branchesPage = query?.branchesPage ?? 1;
+    const branchesLimit = query?.branchesLimit ?? TENANT_DETAILS_DEFAULT_LIMIT;
+
+    if (
+      !Number.isInteger(cafesPage) ||
+      cafesPage < 1 ||
+      !Number.isInteger(cafesLimit) ||
+      cafesLimit < 1 ||
+      cafesLimit > TENANT_DETAILS_MAX_LIMIT ||
+      !Number.isInteger(branchesPage) ||
+      branchesPage < 1 ||
+      !Number.isInteger(branchesLimit) ||
+      branchesLimit < 1 ||
+      branchesLimit > TENANT_DETAILS_MAX_LIMIT
+    ) {
+      throw new BadRequestException(
+        `Invalid pagination parameters (page >= 1, 1 <= limit <= ${TENANT_DETAILS_MAX_LIMIT})`,
+      );
+    }
+
+    const cafesSkip = (cafesPage - 1) * cafesLimit;
+    const branchesSkip = (branchesPage - 1) * branchesLimit;
+
     const tenant = await this.prisma.tenant.findFirst({
       where: { id: tenantId, deletedAt: null },
       select: {
@@ -185,6 +238,8 @@ export class PlatformAdminService {
         },
         members: {
           where: { role: TenantRole.OWNER },
+          take: TENANT_DETAILS_MAX_LIMIT,
+          orderBy: { createdAt: 'asc' },
           select: {
             id: true,
             role: true,
@@ -202,32 +257,10 @@ export class PlatformAdminService {
             },
           },
         },
-        cafes: {
-          where: { deletedAt: null },
-          orderBy: { createdAt: 'desc' },
+        _count: {
           select: {
-            id: true,
-            name: true,
-            status: true,
-            createdAt: true,
-            _count: {
-              select: {
-                branches: { where: { deletedAt: null } },
-                memberships: true,
-              },
-            },
-          },
-        },
-        branches: {
-          where: { deletedAt: null },
-          orderBy: { createdAt: 'asc' },
-          select: {
-            id: true,
-            cafeId: true,
-            name: true,
-            address: true,
-            status: true,
-            createdAt: true,
+            cafes: { where: { deletedAt: null } },
+            branches: { where: { deletedAt: null } },
           },
         },
       },
@@ -237,24 +270,66 @@ export class PlatformAdminService {
       throw new NotFoundException('Tenant not found');
     }
 
-    const [purchaseAgg, refundAgg, activeRewards, totalCustomers, staffCount] =
-      await Promise.all([
-        this.prisma.purchase.aggregate({
-          where: { tenantId, status: PurchaseStatus.COMPLETED },
-          _count: { _all: true },
-          _sum: { amount: true },
-        }),
-        this.prisma.purchase.aggregate({
-          where: { tenantId, status: PurchaseStatus.REFUNDED },
-          _count: { _all: true },
-          _sum: { amount: true },
-        }),
-        this.prisma.reward.count({
-          where: { tenantId, deletedAt: null, status: RewardStatus.ACTIVE },
-        }),
-        this.prisma.membership.count({ where: { tenantId } }),
-        this.prisma.tenantMember.count({ where: { tenantId } }),
-      ]);
+    const [
+      cafes,
+      branches,
+      purchaseAgg,
+      refundAgg,
+      activeRewards,
+      totalCustomers,
+      staffCount,
+    ] = await Promise.all([
+      this.prisma.cafe.findMany({
+        where: { tenantId, deletedAt: null },
+        skip: cafesSkip,
+        take: cafesLimit,
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          name: true,
+          status: true,
+          createdAt: true,
+          _count: {
+            select: {
+              branches: { where: { deletedAt: null } },
+              memberships: true,
+            },
+          },
+        },
+      }),
+      this.prisma.branch.findMany({
+        where: { tenantId, deletedAt: null },
+        skip: branchesSkip,
+        take: branchesLimit,
+        orderBy: { createdAt: 'asc' },
+        select: {
+          id: true,
+          cafeId: true,
+          name: true,
+          address: true,
+          status: true,
+          createdAt: true,
+        },
+      }),
+      this.prisma.purchase.aggregate({
+        where: { tenantId, status: PurchaseStatus.COMPLETED },
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
+      this.prisma.purchase.aggregate({
+        where: { tenantId, status: PurchaseStatus.REFUNDED },
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
+      this.prisma.reward.count({
+        where: { tenantId, deletedAt: null, status: RewardStatus.ACTIVE },
+      }),
+      this.prisma.membership.count({ where: { tenantId } }),
+      this.prisma.tenantMember.count({ where: { tenantId } }),
+    ]);
+
+    const totalCafes = tenant._count.cafes;
+    const totalBranches = tenant._count.branches;
 
     return {
       id: tenant.id,
@@ -270,7 +345,7 @@ export class PlatformAdminService {
         assignedAt: m.createdAt,
         ...m.user,
       })),
-      cafes: tenant.cafes.map((c) => ({
+      cafes: cafes.map((c) => ({
         id: c.id,
         name: c.name,
         status: c.status,
@@ -278,17 +353,29 @@ export class PlatformAdminService {
         branchesCount: c._count.branches,
         customersCount: c._count.memberships,
       })),
-      branches: tenant.branches,
+      cafesMeta: {
+        total: totalCafes,
+        page: cafesPage,
+        limit: cafesLimit,
+        totalPages: Math.ceil(totalCafes / cafesLimit),
+      },
+      branches,
+      branchesMeta: {
+        total: totalBranches,
+        page: branchesPage,
+        limit: branchesLimit,
+        totalPages: Math.ceil(totalBranches / branchesLimit),
+      },
       statistics: {
-        totalCafes: tenant.cafes.length,
-        totalBranches: tenant.branches.length,
+        totalCafes,
+        totalBranches,
         totalStaff: staffCount,
         totalCustomers,
         activeRewards,
         totalPurchases: purchaseAgg._count._all,
-        totalRevenue: formatDecimal(purchaseAgg._sum.amount),
+        totalRevenue: formatMoney(purchaseAgg._sum.amount),
         totalRefunds: refundAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundAgg._sum.amount),
       },
     };
   }
@@ -303,6 +390,14 @@ export class PlatformAdminService {
       where: { slug: normalizedSlug },
     });
     if (existingSlug) {
+      await this.logAdminFailure({
+        actor,
+        action: 'PLATFORM_TENANT_CREATED',
+        entityType: 'Tenant',
+        reason: 'TENANT_SLUG_CONFLICT',
+        context: { slug: normalizedSlug },
+        ipAddress,
+      });
       throw new ConflictException('Tenant slug is already in use');
     }
 
@@ -318,6 +413,14 @@ export class PlatformAdminService {
         select: { id: true },
       });
       if (!targetOwner) {
+        await this.logAdminFailure({
+          actor,
+          action: 'PLATFORM_TENANT_CREATED',
+          entityType: 'Tenant',
+          reason: 'OWNER_USER_NOT_FOUND',
+          context: { slug: normalizedSlug },
+          ipAddress,
+        });
         throw new NotFoundException(
           'Active owner user not found with provided email or phone',
         );
@@ -330,55 +433,78 @@ export class PlatformAdminService {
       where: { code: planCode },
     });
     if (dto.planCode && !plan) {
+      await this.logAdminFailure({
+        actor,
+        action: 'PLATFORM_TENANT_CREATED',
+        entityType: 'Tenant',
+        reason: 'UNKNOWN_SUBSCRIPTION_PLAN',
+        context: { slug: normalizedSlug, planCode },
+        ipAddress,
+      });
       throw new BadRequestException(`Unknown subscription plan: ${planCode}`);
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const created = await tx.tenant.create({
-        data: {
-          name: dto.name.trim(),
-          slug: normalizedSlug,
-          subscriptionPlanId: plan?.id ?? null,
-        },
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          status: true,
-          createdAt: true,
-          updatedAt: true,
-          subscriptionPlan: {
-            select: { id: true, code: true, name: true, maxBranches: true, maxStaff: true },
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const created = await tx.tenant.create({
+          data: {
+            name: dto.name.trim(),
+            slug: normalizedSlug,
+            subscriptionPlanId: plan?.id ?? null,
           },
-        },
-      });
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+            subscriptionPlan: {
+              select: { id: true, code: true, name: true, maxBranches: true, maxStaff: true },
+            },
+          },
+        });
 
-      await tx.tenantMember.create({
-        data: {
+        await tx.tenantMember.create({
+          data: {
+            tenantId: created.id,
+            userId: ownerUserId,
+            role: TenantRole.OWNER,
+          },
+        });
+
+        await this.auditService.logInTx(tx, {
           tenantId: created.id,
-          userId: ownerUserId,
-          role: TenantRole.OWNER,
-        },
-      });
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action: 'PLATFORM_TENANT_CREATED',
+          entityType: 'Tenant',
+          entityId: created.id,
+          status: 'SUCCESS',
+          metadata: {
+            slug: created.slug,
+            ownerUserId,
+            planCode: plan?.code ?? null,
+          },
+          ipAddress,
+        });
 
-      await this.auditService.logInTx(tx, {
-        tenantId: created.id,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+        return created;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
+        actor,
         action: 'PLATFORM_TENANT_CREATED',
         entityType: 'Tenant',
-        entityId: created.id,
-        status: 'SUCCESS',
-        metadata: {
-          slug: created.slug,
-          ownerUserId,
-          planCode: plan?.code ?? null,
+        reason: 'TRANSACTION_FAILED',
+        context: {
+          slug: normalizedSlug,
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return created;
-    });
+      throw error;
+    }
   }
 
   async updateTenant(
@@ -392,6 +518,14 @@ export class PlatformAdminService {
       select: { id: true, name: true, slug: true, subscriptionPlanId: true },
     });
     if (!existing) {
+      await this.logAdminFailure({
+        actor,
+        action: 'PLATFORM_TENANT_UPDATED',
+        entityType: 'Tenant',
+        entityId: tenantId,
+        reason: 'TENANT_NOT_FOUND',
+        ipAddress,
+      });
       throw new NotFoundException('Tenant not found');
     }
 
@@ -404,6 +538,16 @@ export class PlatformAdminService {
           select: { id: true },
         });
         if (conflict) {
+          await this.logAdminFailure({
+            tenantId: existing.id,
+            actor,
+            action: 'PLATFORM_TENANT_UPDATED',
+            entityType: 'Tenant',
+            entityId: existing.id,
+            reason: 'TENANT_SLUG_CONFLICT',
+            context: { attemptedSlug: nextSlug },
+            ipAddress,
+          });
           throw new ConflictException('Tenant slug is already in use');
         }
       }
@@ -416,52 +560,78 @@ export class PlatformAdminService {
         select: { id: true },
       });
       if (!plan) {
+        await this.logAdminFailure({
+          tenantId: existing.id,
+          actor,
+          action: 'PLATFORM_TENANT_UPDATED',
+          entityType: 'Tenant',
+          entityId: existing.id,
+          reason: 'UNKNOWN_SUBSCRIPTION_PLAN',
+          context: { attemptedPlanCode: dto.planCode.trim().toLowerCase() },
+          ipAddress,
+        });
         throw new BadRequestException(`Unknown subscription plan: ${dto.planCode}`);
       }
       nextPlanId = plan.id;
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.tenant.update({
-        where: { id: existing.id },
-        data: {
-          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          ...(nextSlug !== undefined ? { slug: nextSlug } : {}),
-          ...(nextPlanId !== undefined ? { subscriptionPlanId: nextPlanId } : {}),
-        },
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          status: true,
-          createdAt: true,
-          updatedAt: true,
-          subscriptionPlan: {
-            select: { id: true, code: true, name: true, maxBranches: true, maxStaff: true },
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.tenant.update({
+          where: { id: existing.id },
+          data: {
+            ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+            ...(nextSlug !== undefined ? { slug: nextSlug } : {}),
+            ...(nextPlanId !== undefined ? { subscriptionPlanId: nextPlanId } : {}),
           },
-        },
-      });
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+            subscriptionPlan: {
+              select: { id: true, code: true, name: true, maxBranches: true, maxStaff: true },
+            },
+          },
+        });
 
-      await this.auditService.logInTx(tx, {
-        tenantId: updated.id,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+        await this.auditService.logInTx(tx, {
+          tenantId: updated.id,
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action: 'PLATFORM_TENANT_UPDATED',
+          entityType: 'Tenant',
+          entityId: updated.id,
+          status: 'SUCCESS',
+          metadata: {
+            previousName: existing.name,
+            nextName: updated.name,
+            previousSlug: existing.slug,
+            nextSlug: updated.slug,
+            planCode: updated.subscriptionPlan?.code ?? null,
+          },
+          ipAddress,
+        });
+
+        return updated;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
+        tenantId: existing.id,
+        actor,
         action: 'PLATFORM_TENANT_UPDATED',
         entityType: 'Tenant',
-        entityId: updated.id,
-        status: 'SUCCESS',
-        metadata: {
-          previousName: existing.name,
-          nextName: updated.name,
-          previousSlug: existing.slug,
-          nextSlug: updated.slug,
-          planCode: updated.subscriptionPlan?.code ?? null,
+        entityId: existing.id,
+        reason: 'TRANSACTION_FAILED',
+        context: {
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return updated;
-    });
+      throw error;
+    }
   }
 
   async updateTenantStatus(
@@ -470,14 +640,6 @@ export class PlatformAdminService {
     actor: AuthenticatedUser,
     ipAddress?: string | null,
   ) {
-    const existing = await this.prisma.tenant.findFirst({
-      where: { id: tenantId, deletedAt: null },
-      select: { id: true, name: true, slug: true, status: true },
-    });
-    if (!existing) {
-      throw new NotFoundException('Tenant not found');
-    }
-
     const action =
       dto.status === TenantStatus.SUSPENDED
         ? 'PLATFORM_TENANT_SUSPENDED'
@@ -485,38 +647,72 @@ export class PlatformAdminService {
           ? 'PLATFORM_TENANT_ACTIVATED'
           : 'PLATFORM_TENANT_STATUS_UPDATED';
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.tenant.update({
-        where: { id: existing.id },
-        data: { status: dto.status },
-        select: {
-          id: true,
-          name: true,
-          slug: true,
-          status: true,
-          createdAt: true,
-          updatedAt: true,
-        },
-      });
-
-      await this.auditService.logInTx(tx, {
-        tenantId: updated.id,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+    const existing = await this.prisma.tenant.findFirst({
+      where: { id: tenantId, deletedAt: null },
+      select: { id: true, name: true, slug: true, status: true },
+    });
+    if (!existing) {
+      await this.logAdminFailure({
+        actor,
         action,
         entityType: 'Tenant',
-        entityId: updated.id,
-        status: 'SUCCESS',
-        metadata: {
-          previousStatus: existing.status,
-          nextStatus: updated.status,
-          reason: dto.reason?.trim() ?? null,
+        entityId: tenantId,
+        reason: 'TENANT_NOT_FOUND',
+        context: { attemptedStatus: dto.status },
+        ipAddress,
+      });
+      throw new NotFoundException('Tenant not found');
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.tenant.update({
+          where: { id: existing.id },
+          data: { status: dto.status },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+        });
+
+        await this.auditService.logInTx(tx, {
+          tenantId: updated.id,
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action,
+          entityType: 'Tenant',
+          entityId: updated.id,
+          status: 'SUCCESS',
+          metadata: {
+            previousStatus: existing.status,
+            nextStatus: updated.status,
+            reason: dto.reason?.trim() ?? null,
+          },
+          ipAddress,
+        });
+
+        return updated;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
+        tenantId: existing.id,
+        actor,
+        action,
+        entityType: 'Tenant',
+        entityId: existing.id,
+        reason: 'TRANSACTION_FAILED',
+        context: {
+          attemptedStatus: dto.status,
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return updated;
-    });
+      throw error;
+    }
   }
 
   async getTenantActivity(tenantId: string, query: PaginationQueryDto) {
@@ -648,7 +844,7 @@ export class PlatformAdminService {
         row.cafeId,
         {
           totalPurchases: row._count._all,
-          totalRevenue: formatDecimal(row._sum.amount),
+          totalRevenue: formatMoney(row._sum.amount),
         },
       ]),
     );
@@ -795,9 +991,9 @@ export class PlatformAdminService {
         totalCustomers: customersCount,
         activeRewards,
         totalPurchases: purchaseAgg._count._all,
-        totalRevenue: formatDecimal(purchaseAgg._sum.amount),
+        totalRevenue: formatMoney(purchaseAgg._sum.amount),
         totalRefunds: refundAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundAgg._sum.amount),
         totalPointsIssued: earnAgg._sum.points ?? 0,
         totalPointsRedeemed: Math.abs(redeemAgg._sum.points ?? 0),
         totalRedemptions: redemptionsCount,
@@ -816,48 +1012,72 @@ export class PlatformAdminService {
       select: { id: true, tenantId: true, name: true, description: true, logoUrl: true },
     });
     if (!existing) {
+      await this.logAdminFailure({
+        actor,
+        action: 'PLATFORM_CAFE_UPDATED',
+        entityType: 'Cafe',
+        entityId: cafeId,
+        reason: 'CAFE_NOT_FOUND',
+        ipAddress,
+      });
       throw new NotFoundException('Cafe not found');
     }
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.cafe.update({
-        where: { id: existing.id },
-        data: {
-          ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
-          ...(dto.description !== undefined
-            ? { description: dto.description.trim() }
-            : {}),
-          ...(dto.logoUrl !== undefined ? { logoUrl: dto.logoUrl } : {}),
-        },
-        select: {
-          id: true,
-          tenantId: true,
-          name: true,
-          description: true,
-          logoUrl: true,
-          status: true,
-          createdAt: true,
-          updatedAt: true,
-        },
-      });
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.cafe.update({
+          where: { id: existing.id },
+          data: {
+            ...(dto.name !== undefined ? { name: dto.name.trim() } : {}),
+            ...(dto.description !== undefined
+              ? { description: dto.description.trim() }
+              : {}),
+            ...(dto.logoUrl !== undefined ? { logoUrl: dto.logoUrl } : {}),
+          },
+          select: {
+            id: true,
+            tenantId: true,
+            name: true,
+            description: true,
+            logoUrl: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+          },
+        });
 
-      await this.auditService.logInTx(tx, {
+        await this.auditService.logInTx(tx, {
+          tenantId: existing.tenantId,
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action: 'PLATFORM_CAFE_UPDATED',
+          entityType: 'Cafe',
+          entityId: updated.id,
+          status: 'SUCCESS',
+          metadata: {
+            previousName: existing.name,
+            nextName: updated.name,
+          },
+          ipAddress,
+        });
+
+        return updated;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
         tenantId: existing.tenantId,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+        actor,
         action: 'PLATFORM_CAFE_UPDATED',
         entityType: 'Cafe',
-        entityId: updated.id,
-        status: 'SUCCESS',
-        metadata: {
-          previousName: existing.name,
-          nextName: updated.name,
+        entityId: existing.id,
+        reason: 'TRANSACTION_FAILED',
+        context: {
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return updated;
-    });
+      throw error;
+    }
   }
 
   async updateCafeStatus(
@@ -866,14 +1086,6 @@ export class PlatformAdminService {
     actor: AuthenticatedUser,
     ipAddress?: string | null,
   ) {
-    const existing = await this.prisma.cafe.findFirst({
-      where: { id: cafeId, deletedAt: null },
-      select: { id: true, tenantId: true, name: true, status: true },
-    });
-    if (!existing) {
-      throw new NotFoundException('Cafe not found');
-    }
-
     const action =
       dto.status === CafeStatus.SUSPENDED
         ? 'PLATFORM_CAFE_SUSPENDED'
@@ -881,37 +1093,71 @@ export class PlatformAdminService {
           ? 'PLATFORM_CAFE_ACTIVATED'
           : 'PLATFORM_CAFE_STATUS_UPDATED';
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.cafe.update({
-        where: { id: existing.id },
-        data: { status: dto.status },
-        select: {
-          id: true,
-          tenantId: true,
-          name: true,
-          status: true,
-          updatedAt: true,
-        },
-      });
-
-      await this.auditService.logInTx(tx, {
-        tenantId: existing.tenantId,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+    const existing = await this.prisma.cafe.findFirst({
+      where: { id: cafeId, deletedAt: null },
+      select: { id: true, tenantId: true, name: true, status: true },
+    });
+    if (!existing) {
+      await this.logAdminFailure({
+        actor,
         action,
         entityType: 'Cafe',
-        entityId: updated.id,
-        status: 'SUCCESS',
-        metadata: {
-          previousStatus: existing.status,
-          nextStatus: updated.status,
-          reason: dto.reason?.trim() ?? null,
+        entityId: cafeId,
+        reason: 'CAFE_NOT_FOUND',
+        context: { attemptedStatus: dto.status },
+        ipAddress,
+      });
+      throw new NotFoundException('Cafe not found');
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.cafe.update({
+          where: { id: existing.id },
+          data: { status: dto.status },
+          select: {
+            id: true,
+            tenantId: true,
+            name: true,
+            status: true,
+            updatedAt: true,
+          },
+        });
+
+        await this.auditService.logInTx(tx, {
+          tenantId: existing.tenantId,
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action,
+          entityType: 'Cafe',
+          entityId: updated.id,
+          status: 'SUCCESS',
+          metadata: {
+            previousStatus: existing.status,
+            nextStatus: updated.status,
+            reason: dto.reason?.trim() ?? null,
+          },
+          ipAddress,
+        });
+
+        return updated;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
+        tenantId: existing.tenantId,
+        actor,
+        action,
+        entityType: 'Cafe',
+        entityId: existing.id,
+        reason: 'TRANSACTION_FAILED',
+        context: {
+          attemptedStatus: dto.status,
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return updated;
-    });
+      throw error;
+    }
   }
 
   // ==========================================================================
@@ -979,7 +1225,7 @@ export class PlatformAdminService {
         r.branchId,
         {
           totalPurchases: r._count._all,
-          totalRevenue: formatDecimal(r._sum.amount),
+          totalRevenue: formatMoney(r._sum.amount),
         },
       ]),
     );
@@ -1118,10 +1364,10 @@ export class PlatformAdminService {
       },
       statistics: {
         totalPurchases: purchaseAgg._count._all,
-        totalRevenue: formatDecimal(purchaseAgg._sum.amount),
+        totalRevenue: formatMoney(purchaseAgg._sum.amount),
         totalPointsEarned: purchaseAgg._sum.pointsEarned ?? 0,
         totalRefunds: refundAgg._count._all,
-        totalRefundedAmount: formatDecimal(refundAgg._sum.amount),
+        totalRefundedAmount: formatMoney(refundAgg._sum.amount),
         confirmedVisits,
         totalRedemptions: redemptionsCount,
       },
@@ -1134,52 +1380,79 @@ export class PlatformAdminService {
     actor: AuthenticatedUser,
     ipAddress?: string | null,
   ) {
-    const existing = await this.prisma.branch.findFirst({
-      where: { id: branchId, deletedAt: null },
-      select: { id: true, tenantId: true, cafeId: true, name: true, status: true },
-    });
-    if (!existing) {
-      throw new NotFoundException('Branch not found');
-    }
-
     const action =
       dto.status === BranchStatus.ACTIVE
         ? 'PLATFORM_BRANCH_ACTIVATED'
         : 'PLATFORM_BRANCH_DEACTIVATED';
 
-    return this.prisma.$transaction(async (tx) => {
-      const updated = await tx.branch.update({
-        where: { id: existing.id },
-        data: { status: dto.status },
-        select: {
-          id: true,
-          tenantId: true,
-          cafeId: true,
-          name: true,
-          status: true,
-          updatedAt: true,
-        },
-      });
-
-      await this.auditService.logInTx(tx, {
-        tenantId: existing.tenantId,
-        actorId: actor.id,
-        actorRole: PlatformRole.SUPER_ADMIN,
+    const existing = await this.prisma.branch.findFirst({
+      where: { id: branchId, deletedAt: null },
+      select: { id: true, tenantId: true, cafeId: true, name: true, status: true },
+    });
+    if (!existing) {
+      await this.logAdminFailure({
+        actor,
         action,
         entityType: 'Branch',
-        entityId: updated.id,
-        status: 'SUCCESS',
-        metadata: {
+        entityId: branchId,
+        reason: 'BRANCH_NOT_FOUND',
+        context: { attemptedStatus: dto.status },
+        ipAddress,
+      });
+      throw new NotFoundException('Branch not found');
+    }
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        const updated = await tx.branch.update({
+          where: { id: existing.id },
+          data: { status: dto.status },
+          select: {
+            id: true,
+            tenantId: true,
+            cafeId: true,
+            name: true,
+            status: true,
+            updatedAt: true,
+          },
+        });
+
+        await this.auditService.logInTx(tx, {
+          tenantId: existing.tenantId,
+          actorId: actor.id,
+          actorRole: PlatformRole.SUPER_ADMIN,
+          action,
+          entityType: 'Branch',
+          entityId: updated.id,
+          status: 'SUCCESS',
+          metadata: {
+            cafeId: existing.cafeId,
+            previousStatus: existing.status,
+            nextStatus: updated.status,
+            reason: dto.reason?.trim() ?? null,
+          },
+          ipAddress,
+        });
+
+        return updated;
+      });
+    } catch (error) {
+      await this.logAdminFailure({
+        tenantId: existing.tenantId,
+        actor,
+        action,
+        entityType: 'Branch',
+        entityId: existing.id,
+        reason: 'TRANSACTION_FAILED',
+        context: {
           cafeId: existing.cafeId,
-          previousStatus: existing.status,
-          nextStatus: updated.status,
-          reason: dto.reason?.trim() ?? null,
+          attemptedStatus: dto.status,
+          errorType: error instanceof Error ? error.name : 'UnknownError',
         },
         ipAddress,
       });
-
-      return updated;
-    });
+      throw error;
+    }
   }
 
   // ==========================================================================
@@ -1187,13 +1460,11 @@ export class PlatformAdminService {
   // ==========================================================================
 
   async listAuditLogs(query: ListPlatformAuditLogsQueryDto) {
-    const createdAtFilter: Prisma.DateTimeFilter = {};
-    if (query.from) {
-      createdAtFilter.gte = new Date(query.from);
-    }
-    if (query.to) {
-      createdAtFilter.lte = new Date(query.to);
-    }
+    const dateRange = resolveFilterDateRange({
+      from: query.from,
+      to: query.to,
+      timezone: query.timezone,
+    });
 
     const where: Prisma.AuditLogWhereInput = {
       ...(query.tenantId ? { tenantId: query.tenantId } : {}),
@@ -1201,7 +1472,7 @@ export class PlatformAdminService {
       ...(query.action ? { action: query.action.trim() } : {}),
       ...(query.entityType ? { entityType: query.entityType.trim() } : {}),
       ...(query.status ? { status: query.status } : {}),
-      ...(query.from || query.to ? { createdAt: createdAtFilter } : {}),
+      ...(dateRange ? { createdAt: dateRange.filter } : {}),
     };
 
     const [logs, total] = await Promise.all([
