@@ -12,9 +12,11 @@ import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BranchesModule } from './modules/branches/branches.module';
 import { CafesModule } from './modules/cafes/cafes.module';
+import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { HealthModule } from './modules/health/health.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
 import { MembershipsModule } from './modules/memberships/memberships.module';
+import { PlatformAdminModule } from './modules/platform-admin/platform-admin.module';
 import { PurchasesModule } from './modules/purchases/purchases.module';
 import { QrModule } from './modules/qr/qr.module';
 import { RewardsModule } from './modules/rewards/rewards.module';
@@ -60,6 +62,8 @@ import { VisitsModule } from './modules/visits/visits.module';
     LoyaltyModule,
     RewardsModule,
     PurchasesModule,
+    PlatformAdminModule,
+    DashboardModule,
   ],
   providers: [
     {

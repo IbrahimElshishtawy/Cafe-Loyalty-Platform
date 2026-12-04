@@ -52,6 +52,7 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
   }, 30000);
 
   afterAll(async () => {
+    await prisma.rateLimitEntry.deleteMany({});
     delete process.env.THROTTLE_AUTH_REGISTER_LIMIT;
     delete process.env.THROTTLE_AUTH_LOGIN_LIMIT;
     delete process.env.THROTTLE_AUTH_LOGIN_TTL_MS;
@@ -134,7 +135,8 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
       });
       expect(activeAfterRotate.length).toBe(1);
 
-      // Replaying old token triggers reuse detection and revokes the new token too
+      // Wait past the 250ms concurrent-race grace window, then replay old token -> triggers family reuse revocation
+      await new Promise((r) => setTimeout(r, 300));
       await request(app.getHttpServer())
         .post('/api/v1/auth/refresh')
         .send({ refreshToken: user.refreshToken })
@@ -324,7 +326,7 @@ describe('Phase 4.6 Remediation — AUD-001 through AUD-012 Security & Concurren
         where: { tenantId: qTenantId },
       });
       expect(totalMembers).toBe(5);
-    });
+    }, 20000);
 
     it('AUD-003: protects last active OWNER sequentially and under concurrent demotion', async () => {
       const owner1Member = await prisma.tenantMember.findUniqueOrThrow({

@@ -274,7 +274,7 @@ export class QrService {
       branchId: branch.id,
       cafeId: branch.cafeId,
       tokenType: existing.tokenType,
-      qrCode: decryptToken(existing.tokenCiphertext, this.encryptionKey),
+      qrCode: decryptTokenWithKeyring(existing.tokenCiphertext, this.keyring),
       createdAt: existing.createdAt,
     };
   }

@@ -419,6 +419,7 @@ model Branch {
 
   @@index([tenantId, cafeId])
   @@index([cafeId, status])
+  @@index([tenantId, status])
   @@map("branches")
 }
 
@@ -470,6 +471,8 @@ model Membership {
   @@unique([cafeId, customerId])
   @@unique([tenantId, membershipNumber])
   @@index([tenantId, status])
+  @@index([tenantId, cafeId, joinedAt])
+  @@index([tenantId, branchId, joinedAt])
   @@index([customerId])
   @@map("memberships")
 }
@@ -645,6 +648,8 @@ model Purchase {
   @@unique([cafeId, idempotencyKey])
   @@index([tenantId, cafeId, createdAt])
   @@index([tenantId, branchId])
+  @@index([tenantId, branchId, createdAt])
+  @@index([tenantId, status, createdAt])
   @@index([customerId, cafeId, createdAt])
   @@index([membershipId])
   @@map("purchases")
@@ -702,6 +707,7 @@ model LoyaltyTransaction {
   allocations      LoyaltyPointAllocation[]
 
   @@index([tenantId, cafeId, createdAt])
+  @@index([tenantId, transactionType, createdAt])
   @@index([loyaltyAccountId, createdAt])
   @@index([customerId, cafeId, createdAt])
   @@map("loyalty_transactions")
@@ -879,6 +885,7 @@ model RewardRedemption {
 
   @@unique([cafeId, idempotencyKey])
   @@index([tenantId, cafeId, redeemedAt])
+  @@index([tenantId, branchId, redeemedAt])
   @@index([customerId, cafeId, redeemedAt])
   @@index([membershipId])
   @@map("reward_redemptions")
@@ -975,9 +982,11 @@ model AuditLog {
   id         String   @id @default(uuid()) @db.Uuid
   tenantId   String?  @map("tenant_id") @db.Uuid
   actorId    String?  @map("actor_id") @db.Uuid
+  actorRole  String?  @map("actor_role")
   action     String
   entityType String   @map("entity_type")
   entityId   String?  @map("entity_id")
+  status     String   @default("SUCCESS")
   metadata   Json?
   ipAddress  String?  @map("ip_address")
   createdAt  DateTime @default(now()) @map("created_at")
@@ -988,6 +997,9 @@ model AuditLog {
   @@index([tenantId, createdAt])
   @@index([actorId, createdAt])
   @@index([entityType, entityId])
+  @@index([action, createdAt])
+  @@index([status, createdAt])
+  @@index([createdAt])
   @@map("audit_logs")
 }
 

@@ -119,7 +119,8 @@ describe('Phase 1 — Foundation E2E (Auth, Tenants, Cafes, Branches, Isolation 
     expect(rotated.body.accessToken).toBeDefined();
     expect(rotated.body.refreshToken).not.toBe(ownerARefresh);
 
-    // Reusing the old revoked refresh token must fail with 401
+    // Wait past the 250ms concurrent-race grace window, then reusing the old revoked refresh token must fail with 401
+    await new Promise((r) => setTimeout(r, 300));
     await request(app.getHttpServer())
       .post('/api/v1/auth/refresh')
       .send({ refreshToken: ownerARefresh })

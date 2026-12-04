@@ -210,13 +210,19 @@ export class AuthService {
         }
 
         if (storedToken.revokedAt) {
-          // Concurrent multi-tab race: request arrived before the winning rotation finished,
-          // and the replacement token is still active. Do NOT revoke the winning token/family.
+          // Concurrent multi-tab race: request arrived within the bounded concurrent rotation
+          // grace window (default 250ms) while the replacement token is still unused/active.
+          // Do NOT revoke the winning token/family; once the grace window elapses OR the
+          // replacement token is used/revoked, any replay triggers family-scoped revocation.
+          const concurrentGraceMs = Number(
+            this.configService.get('REFRESH_CONCURRENT_GRACE_MS', 250),
+          );
           const isConcurrentInFlightRace =
             storedToken.usedAt !== null &&
             storedToken.replacedBy !== null &&
             storedToken.replacedBy.revokedAt === null &&
-            requestReceivedAt.getTime() <= storedToken.usedAt.getTime();
+            requestReceivedAt.getTime() - storedToken.usedAt.getTime() <=
+              concurrentGraceMs;
 
           if (isConcurrentInFlightRace) {
             return {
