@@ -14,8 +14,36 @@ export class ApiError extends Error {
 
 const STORAGE_TENANT = 'cl_active_tenant_id';
 const STORAGE_CAFE = 'cl_active_cafe_id';
+const STORAGE_BRANCH = 'cl_active_branch_id';
 
 let inMemoryCsrfToken: string | null = null;
+
+export type SessionExpiredListener = () => void;
+const sessionExpiredListeners = new Set<SessionExpiredListener>();
+let sessionExpiredNotified = false;
+
+export function onSessionExpired(listener: SessionExpiredListener): () => void {
+  sessionExpiredListeners.add(listener);
+  return () => {
+    sessionExpiredListeners.delete(listener);
+  };
+}
+
+export function resetSessionExpiredFlag() {
+  sessionExpiredNotified = false;
+}
+
+function notifySessionExpired() {
+  if (sessionExpiredNotified) return;
+  sessionExpiredNotified = true;
+  for (const listener of sessionExpiredListeners) {
+    try {
+      listener();
+    } catch {
+      // Isolate listener failures so all subscribers run safely.
+    }
+  }
+}
 
 /**
  * AUD-021: Always prefer the live browser `cl_csrf` cookie over stale tab-local memory
@@ -64,6 +92,7 @@ export function clearStoredSession() {
   localStorage.removeItem('cl_refresh_token');
   localStorage.removeItem(STORAGE_TENANT);
   localStorage.removeItem(STORAGE_CAFE);
+  localStorage.removeItem(STORAGE_BRANCH);
 }
 
 export function isAbortError(err: unknown): boolean {
@@ -119,9 +148,11 @@ export function formatApiError(
   return t('حدث خطأ غير متوقع', 'An unexpected error occurred');
 }
 
-let refreshInFlight: Promise<boolean> | null = null;
+type RefreshOutcome = 'refreshed' | 'expired' | 'network_error';
 
-async function executeRefreshCall(): Promise<boolean> {
+let refreshInFlight: Promise<RefreshOutcome> | null = null;
+
+async function executeRefreshCall(): Promise<RefreshOutcome> {
   try {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -139,18 +170,20 @@ async function executeRefreshCall(): Promise<boolean> {
     // Another tab rotated the refresh token concurrently; cookies are already updated.
     if (res.status === 409) {
       inMemoryCsrfToken = null;
-      return true;
+      resetSessionExpiredFlag();
+      return 'refreshed';
     }
 
     if (!res.ok) {
       clearStoredSession();
-      return false;
+      return 'expired';
     }
     const nextCsrf = res.headers.get('X-CSRF-Token');
     if (nextCsrf) inMemoryCsrfToken = nextCsrf;
-    return true;
+    resetSessionExpiredFlag();
+    return 'refreshed';
   } catch {
-    return false;
+    return 'network_error';
   }
 }
 
@@ -158,7 +191,7 @@ async function executeRefreshCall(): Promise<boolean> {
  * AUD-022: Coordinates refresh across same-origin browser tabs via the Web Locks API
  * (without storing any tokens in localStorage/sessionStorage) and deduplicates in-tab calls.
  */
-async function tryRefreshToken(): Promise<boolean> {
+async function tryRefreshToken(): Promise<RefreshOutcome> {
   if (refreshInFlight) return refreshInFlight;
 
   refreshInFlight = (async () => {
@@ -195,6 +228,8 @@ export interface ApiRequestOptions {
   body?: unknown;
   tenantId?: string | null;
   skipAuth?: boolean;
+  /** Suppresses global session-expired redirect (used for initial session restore probes). */
+  suppressSessionExpired?: boolean;
   signal?: AbortSignal;
 }
 
@@ -242,9 +277,12 @@ export async function apiRequest<T>(
   }
 
   if (res.status === 401 && !options.skipAuth && !_retried) {
-    const refreshed = await tryRefreshToken();
-    if (refreshed) {
+    const outcome = await tryRefreshToken();
+    if (outcome === 'refreshed') {
       return apiRequest<T>(path, options, true);
+    }
+    if (outcome === 'expired' && !options.suppressSessionExpired) {
+      notifySessionExpired();
     }
   }
 
@@ -266,4 +304,14 @@ export async function apiRequest<T>(
   }
 
   return parsed as T;
+}
+
+/**
+ * Helper for Platform Admin API requests that guarantees `X-Tenant-Id` is never attached.
+ */
+export function platformApiRequest<T>(
+  path: string,
+  options: Omit<ApiRequestOptions, 'tenantId'> = {},
+): Promise<T> {
+  return apiRequest<T>(path, { ...options, tenantId: null });
 }

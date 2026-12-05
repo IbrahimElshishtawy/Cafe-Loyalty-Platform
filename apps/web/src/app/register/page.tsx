@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { Coffee } from 'lucide-react';
 import { Button } from '@/components/ui/primitives';
+import { getDefaultRouteForUser } from '@/lib/permissions';
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
 import { apiRequest, formatApiError } from '@/services/api';
@@ -12,7 +13,7 @@ import { apiRequest, formatApiError } from '@/services/api';
 export default function RegisterPage() {
   const router = useRouter();
   const { t } = useAppPreferences();
-  const { register, refreshSession } = useAuth();
+  const { user, activeTenant, loading, register, refreshSession } = useAuth();
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
@@ -21,6 +22,11 @@ export default function RegisterPage() {
   const [branchName, setBranchName] = useState('Main Branch');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (loading || !user || submitting) return;
+    router.replace(getDefaultRouteForUser(user, activeTenant));
+  }, [loading, user, activeTenant, submitting, router]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -52,8 +58,8 @@ export default function RegisterPage() {
         body: { name: branchName || 'Main Branch' },
       });
 
-      await refreshSession();
-      router.push('/dashboard');
+      const snapshot = await refreshSession();
+      router.replace(getDefaultRouteForUser(snapshot.user, snapshot.activeTenant));
     } catch (err) {
       setError(formatApiError(err, t));
     } finally {

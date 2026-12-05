@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import { Cairo, Inter } from 'next/font/google';
 import { AppPreferencesProvider } from '@/providers/app-provider';
 import { AuthProvider } from '@/providers/auth-provider';
+import { ToastProvider } from '@/components/ui/toast';
 import './globals.css';
 
 const cairo = Cairo({
@@ -38,7 +39,9 @@ export default function RootLayout({
     >
       <body className="min-h-screen antialiased">
         <AppPreferencesProvider>
-          <AuthProvider>{children}</AuthProvider>
+          <ToastProvider>
+            <AuthProvider>{children}</AuthProvider>
+          </ToastProvider>
         </AppPreferencesProvider>
       </body>
     </html>
