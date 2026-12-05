@@ -39,7 +39,7 @@ export function assertValidUuid(
 }
 
 export interface BuildQueryStringOptions {
-  /** Keys that must be valid UUIDs; empty or invalid values are omitted. */
+  /** Keys that must be valid UUIDs when explicitly provided (undefined/null are omitted). */
   uuidKeys?: readonly string[];
   /** Keys that must be positive integers; non-positive / NaN values are omitted. */
   positiveIntKeys?: readonly string[];
@@ -49,8 +49,10 @@ export interface BuildQueryStringOptions {
  * Safely serializes query parameters into a URL query string (`?a=1&b=2` or `""`).
  *
  * Guarantees:
- * - Never serializes `undefined`, `null`, empty strings, or whitespace-only strings.
- * - Never serializes invalid UUIDs for UUID parameters (e.g. `cafeId`, `branchId`).
+ * - Intentionally omitted values (`undefined`, `null`) are never serialized.
+ * - Never serializes empty strings or whitespace-only strings for general string parameters.
+ * - Strictly validates explicitly supplied UUID parameters (e.g. `cafeId`, `branchId`):
+ *   throws a validation error instead of silently dropping an invalid UUID into an All-Cafes request.
  * - Never serializes `NaN`, `Infinity`, or non-positive integers for pagination limits.
  */
 export function buildQueryString(
@@ -72,10 +74,11 @@ export function buildQueryString(
     if (rawValue === undefined || rawValue === null) continue;
 
     if (uuidKeys.has(key)) {
-      const normalizedUuid = normalizeUuidParam(rawValue);
-      if (normalizedUuid) {
-        search.set(key, normalizedUuid);
-      }
+      const normalizedUuid = assertValidUuid(
+        typeof rawValue === 'string' ? rawValue : null,
+        key,
+      );
+      search.set(key, normalizedUuid);
       continue;
     }
 

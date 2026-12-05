@@ -45,10 +45,18 @@ export function useApiQuery<T>(
 
   const seqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const scopeKey = `${tenantId ?? ''}|${path ?? ''}`;
+  const prevScopeKeyRef = useRef(scopeKey);
 
   const execute = useCallback(async () => {
+    const scopeChanged = prevScopeKeyRef.current !== scopeKey;
+    prevScopeKeyRef.current = scopeKey;
+
     if (!enabled || !path) {
       abortRef.current?.abort();
+      seqRef.current += 1;
+      setData(null);
+      setError(null);
       setLoading(false);
       return;
     }
@@ -58,6 +66,9 @@ export function useApiQuery<T>(
     abortRef.current = controller;
     const seq = ++seqRef.current;
 
+    if (scopeChanged) {
+      setData(null);
+    }
     setLoading(true);
     setError(null);
 
@@ -82,7 +93,7 @@ export function useApiQuery<T>(
         setLoading(false);
       }
     }
-  }, [enabled, path, tenantId, skipAuth]);
+  }, [enabled, path, tenantId, skipAuth, scopeKey]);
 
   useEffect(() => {
     execute();

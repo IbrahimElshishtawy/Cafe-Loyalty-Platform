@@ -67,11 +67,11 @@ describe('Safe Query Parameter Serialization', () => {
     );
   });
 
-  it('omits empty strings, nullish values, invalid UUIDs, and non-positive pagination numbers', () => {
+  it('omits nullish UUIDs, empty general strings, and non-positive pagination numbers', () => {
     expect(
       buildQueryString({
-        cafeId: '',
-        branchId: 'all',
+        cafeId: undefined,
+        branchId: null,
         period: '   ',
         from: null,
         to: undefined,
@@ -81,6 +81,17 @@ describe('Safe Query Parameter Serialization', () => {
         recentLimit: Number.NaN,
       }),
     ).toBe('');
+  });
+
+  it('rejects explicitly supplied invalid UUID query parameters instead of silently dropping them', () => {
+    expect(() => buildQueryString({ cafeId: '' })).toThrow(/Invalid cafeId/);
+    expect(() => buildQueryString({ cafeId: 'all' })).toThrow(/Invalid cafeId/);
+    expect(() => buildQueryString({ cafeId: 'not-a-uuid' })).toThrow(
+      /Invalid cafeId/,
+    );
+    expect(() => buildQueryString({ branchId: 'bad-branch' })).toThrow(
+      /Invalid branchId/,
+    );
   });
 
   it('serializes valid UUIDs, trimmed strings, and positive integers cleanly', () => {
@@ -102,14 +113,18 @@ describe('Safe Query Parameter Serialization', () => {
 });
 
 describe('Owner Dashboard Path Builders', () => {
-  it('omits cafeId for All Cafes (undefined, null, empty string, or invalid UUID)', () => {
+  it('omits cafeId only for intentionally omitted All Cafes (undefined or null) and rejects invalid UUIDs', () => {
     expect(buildOwnerOverviewPath()).toBe('/dashboard/overview');
     expect(buildOwnerOverviewPath({ cafeId: undefined })).toBe('/dashboard/overview');
     expect(buildOwnerOverviewPath({ cafeId: null })).toBe('/dashboard/overview');
-    expect(buildOwnerOverviewPath({ cafeId: '' })).toBe('/dashboard/overview');
-    expect(buildOwnerOverviewPath({ cafeId: 'all' })).toBe('/dashboard/overview');
     expect(buildOwnerOverviewPath({ cafeId: CAFE_UUID })).toBe(
       `/dashboard/overview?cafeId=${CAFE_UUID}`,
+    );
+
+    expect(() => buildOwnerOverviewPath({ cafeId: '' })).toThrow(/Invalid cafeId/);
+    expect(() => buildOwnerOverviewPath({ cafeId: 'all' })).toThrow(/Invalid cafeId/);
+    expect(() => buildOwnerOverviewPath({ cafeId: 'not-a-uuid' })).toThrow(
+      /Invalid cafeId/,
     );
   });
 
@@ -117,7 +132,7 @@ describe('Owner Dashboard Path Builders', () => {
     expect(
       buildOwnerAnalyticsPath({
         cafeId: CAFE_UUID,
-        branchId: '',
+        branchId: null,
         period: 'custom',
         from: '2026-11-01',
         to: '2026-11-15',
