@@ -15,9 +15,26 @@ export interface DateRangeValue {
 
 export const MAX_CUSTOM_DATE_RANGE_DAYS = 366;
 
+const TIMEZONE_PATTERN = /^[A-Za-z0-9_/+:-]+$/;
+
+export function isValidTimezone(tz: string | null | undefined): boolean {
+  if (typeof tz !== 'string') return false;
+  const trimmed = tz.trim();
+  if (!trimmed || trimmed.length > 64 || !TIMEZONE_PATTERN.test(trimmed)) {
+    return false;
+  }
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(new Date());
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function getBrowserTimezone(): string {
   try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    const detected = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return isValidTimezone(detected) ? detected : 'UTC';
   } catch {
     return 'UTC';
   }
@@ -33,13 +50,32 @@ export interface DateRangeValidationResult {
     | 'RANGE_TOO_LARGE';
 }
 
-const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function parseStrictCalendarDateUtc(value: string): number | null {
+  const match = ISO_DATE_RE.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const utcMs = Date.UTC(year, month - 1, day);
+  const verify = new Date(utcMs);
+  if (
+    verify.getUTCFullYear() !== year ||
+    verify.getUTCMonth() !== month - 1 ||
+    verify.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return utcMs;
+}
 
 /**
- * Validates a custom date range against backend Phase 5.1 rules:
- * - Both `from` and `to` required for custom period (YYYY-MM-DD)
+ * Validates a custom date range against backend Phase 5.1 rules (`resolveAnalyticsDateRange`):
+ * - Both `from` and `to` required for custom period (valid calendar `YYYY-MM-DD`)
  * - `from <= to`
- * - Span <= 366 days
+ * - Inclusive span `diffCalendarDays(from, to) + 1 <= 366` days
  */
 export function validateDateRange(
   value: Pick<DateRangeValue, 'period' | 'from' | 'to'>,
@@ -52,22 +88,18 @@ export function validateDateRange(
     return { valid: false, errorCode: 'MISSING_BOUNDS' };
   }
 
-  if (!ISO_DATE_RE.test(value.from) || !ISO_DATE_RE.test(value.to)) {
+  const fromMs = parseStrictCalendarDateUtc(value.from);
+  const toMs = parseStrictCalendarDateUtc(value.to);
+  if (fromMs === null || toMs === null) {
     return { valid: false, errorCode: 'INVALID_FORMAT' };
   }
 
-  const fromMs = Date.parse(`${value.from}T00:00:00Z`);
-  const toMs = Date.parse(`${value.to}T00:00:00Z`);
-  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) {
-    return { valid: false, errorCode: 'INVALID_FORMAT' };
-  }
-
-  if (fromMs > toMs) {
+  const spanDays = Math.round((toMs - fromMs) / 86_400_000) + 1;
+  if (spanDays <= 0) {
     return { valid: false, errorCode: 'INVERTED_RANGE' };
   }
 
-  const diffDays = Math.floor((toMs - fromMs) / (1000 * 60 * 60 * 24));
-  if (diffDays > MAX_CUSTOM_DATE_RANGE_DAYS) {
+  if (spanDays > MAX_CUSTOM_DATE_RANGE_DAYS) {
     return { valid: false, errorCode: 'RANGE_TOO_LARGE' };
   }
 
