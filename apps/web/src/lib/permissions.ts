@@ -246,6 +246,14 @@ export function getDefaultRouteForUser(
 
 /**
  * Operational `/dashboard/*` sub-routes accessible to staff roles (`CASHIER` & `MANAGER`).
+ *
+ * NOTE:
+ * - `/dashboard/branches` (exact) is the operational branch management route accessible to
+ *   both `OWNER` and `MANAGER`.
+ * - `/dashboard/branches/:branchId` is the Owner-only branch performance detail route
+ *   backed by `GET /dashboard/branches/:branchId` and is explicitly DENIED to `MANAGER`.
+ * - `/dashboard/cafes` (exact) is accessible to `OWNER` and `MANAGER` (with tenant-wide vs.
+ *   branch-locked edit restrictions enforced by backend and UI).
  */
 const CASHIER_ALLOWED_PREFIXES = [
   '/dashboard/purchases',
@@ -259,6 +267,10 @@ const MANAGER_ALLOWED_DASHBOARD_PREFIXES = [
   '/dashboard/customers',
   '/dashboard/loyalty',
   '/dashboard/qr',
+];
+
+const MANAGER_ALLOWED_DASHBOARD_EXACT_PATHS = [
+  '/dashboard/cafes',
   '/dashboard/branches',
 ];
 
@@ -272,8 +284,12 @@ export function isPathAuthorizedForUser(
   activeTenant: TenantMembershipSummary | null | undefined,
 ): boolean {
   if (!user) return false;
-  // Normalize query string / hash
-  const cleanPath = pathname.split('?')[0].split('#')[0];
+  // Normalize query string, hash, and trailing slash
+  const stripped = pathname.split('?')[0].split('#')[0];
+  const cleanPath =
+    stripped.length > 1 && stripped.endsWith('/')
+      ? stripped.slice(0, -1)
+      : stripped;
 
   if (cleanPath === '/admin' || cleanPath.startsWith('/admin/')) {
     return isPlatformAdmin(user);
@@ -288,6 +304,9 @@ export function isPathAuthorizedForUser(
     if (isPlatformAdmin(user)) return true;
     if (isOwner(user, activeTenant)) return true;
     if (isManager(user, activeTenant)) {
+      if (MANAGER_ALLOWED_DASHBOARD_EXACT_PATHS.includes(cleanPath)) {
+        return true;
+      }
       return MANAGER_ALLOWED_DASHBOARD_PREFIXES.some(
         (prefix) => cleanPath === prefix || cleanPath.startsWith(`${prefix}/`),
       );

@@ -19,6 +19,7 @@ import {
   resolveRolePermissions,
   sanitizeRedirectPath,
 } from './permissions';
+import { getDashboardNavForUser } from '@/config/navigation';
 import type { TenantMembershipSummary, UserProfile } from '@/types/api';
 
 const makeMembership = (
@@ -258,5 +259,70 @@ describe('Inactive Membership Filtering & Role-Based Redirects (All 6 Scenarios)
     expect(sanitizeRedirectPath('https://evil.com')).toBeNull();
     expect(sanitizeRedirectPath('/login?reason=expired')).toBeNull();
     expect(sanitizeRedirectPath('/unauthorized')).toBeNull();
+  });
+
+  it('enforces Phase 6.2 Owner vs Manager vs Cashier route and navigation boundaries', () => {
+    const user = makeUser();
+    const admin = makeUser({ platformRole: 'SUPER_ADMIN' });
+    const owner = makeMembership({ role: 'OWNER' });
+    const tenantManager = makeMembership({ role: 'MANAGER', branchId: null });
+    const branchManager = makeMembership({ role: 'MANAGER', branchId: 'branch-1' });
+    const cashier = makeMembership({ role: 'CASHIER', branchId: 'branch-1' });
+
+    const branchDetailPath =
+      '/dashboard/branches/33333333-3333-4333-8333-333333333333';
+
+    // OWNER & SUPER_ADMIN can access all Owner dashboard routes
+    for (const [actor, membership] of [
+      [user, owner],
+      [admin, null],
+    ] as const) {
+      expect(isPathAuthorizedForUser('/dashboard', actor, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/analytics', actor, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/cafes', actor, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/branches', actor, membership)).toBe(true);
+      expect(isPathAuthorizedForUser(branchDetailPath, actor, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/activity', actor, membership)).toBe(true);
+    }
+
+    // MANAGER (both tenant-wide and branch-locked): operational cafes/branches only, NEVER Owner analytics/detail
+    for (const membership of [tenantManager, branchManager]) {
+      expect(isPathAuthorizedForUser('/dashboard/cafes', user, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/branches', user, membership)).toBe(true);
+      expect(isPathAuthorizedForUser('/dashboard/branches/', user, membership)).toBe(true);
+      expect(isPathAuthorizedForUser(branchDetailPath, user, membership)).toBe(false);
+      expect(isPathAuthorizedForUser('/dashboard', user, membership)).toBe(false);
+      expect(isPathAuthorizedForUser('/dashboard/analytics', user, membership)).toBe(false);
+      expect(isPathAuthorizedForUser('/dashboard/activity', user, membership)).toBe(false);
+    }
+
+    // CASHIER: POS/operational only, NEVER cafes, branches, analytics, or activity
+    expect(isPathAuthorizedForUser('/dashboard/cafes', user, cashier)).toBe(false);
+    expect(isPathAuthorizedForUser('/dashboard/branches', user, cashier)).toBe(false);
+    expect(isPathAuthorizedForUser(branchDetailPath, user, cashier)).toBe(false);
+    expect(isPathAuthorizedForUser('/dashboard/analytics', user, cashier)).toBe(false);
+    expect(isPathAuthorizedForUser('/dashboard/activity', user, cashier)).toBe(false);
+
+    // Navigation items per role
+    const ownerHrefs = getDashboardNavForUser(user, owner).map((i) => i.href);
+    expect(ownerHrefs).toContain('/dashboard');
+    expect(ownerHrefs).toContain('/dashboard/analytics');
+    expect(ownerHrefs).toContain('/dashboard/cafes');
+    expect(ownerHrefs).toContain('/dashboard/branches');
+    expect(ownerHrefs).toContain('/dashboard/activity');
+
+    const managerHrefs = getDashboardNavForUser(user, tenantManager).map((i) => i.href);
+    expect(managerHrefs).toContain('/manager');
+    expect(managerHrefs).toContain('/dashboard/cafes');
+    expect(managerHrefs).toContain('/dashboard/branches');
+    expect(managerHrefs).not.toContain('/dashboard');
+    expect(managerHrefs).not.toContain('/dashboard/analytics');
+    expect(managerHrefs).not.toContain('/dashboard/activity');
+
+    const cashierHrefs = getDashboardNavForUser(user, cashier).map((i) => i.href);
+    expect(cashierHrefs).not.toContain('/dashboard/cafes');
+    expect(cashierHrefs).not.toContain('/dashboard/branches');
+    expect(cashierHrefs).not.toContain('/dashboard/analytics');
+    expect(cashierHrefs).not.toContain('/dashboard/activity');
   });
 });

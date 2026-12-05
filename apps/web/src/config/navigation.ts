@@ -87,6 +87,13 @@ export const OWNER_NAV_ITEMS: readonly NavItemConfig[] = [
     requiredPermissions: [Permission.OWNER_ANALYTICS_READ],
   },
   {
+    href: '/dashboard/cafes',
+    labelAr: 'إدارة الكافيهات',
+    labelEn: 'Cafes',
+    icon: Coffee,
+    requiredPermissions: [Permission.OWNER_DASHBOARD_READ],
+  },
+  {
     href: '/dashboard/customers',
     labelAr: 'العملاء والعضويات',
     labelEn: 'Customers',
@@ -172,6 +179,20 @@ export const MANAGER_NAV_ITEMS: readonly NavItemConfig[] = [
     labelAr: 'إدارة رموز QR',
     labelEn: 'QR Management',
     icon: QrCode,
+  },
+  {
+    href: '/dashboard/cafes',
+    labelAr: 'الكافيهات',
+    labelEn: 'Cafes',
+    icon: Coffee,
+    exact: true,
+  },
+  {
+    href: '/dashboard/branches',
+    labelAr: 'إدارة الفروع',
+    labelEn: 'Branches',
+    icon: Store,
+    exact: true,
   },
 ];
 

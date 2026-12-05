@@ -52,23 +52,39 @@ export interface BranchItem {
   id: string;
   tenantId: string;
   cafeId: string;
+  publicCode?: string | null;
   name: string;
   address: string | null;
   latitude: string | null;
   longitude: string | null;
   geofenceRadius: number;
+  checkinRadiusMeters?: number;
+  checkinMaxAccuracyMeters?: number;
+  checkinMaxLocationAgeSeconds?: number;
+  checkinChallengeTtlSeconds?: number;
   status: 'ACTIVE' | 'INACTIVE';
   createdAt: string;
+}
+
+export interface CafeLoyaltyRuleSummary {
+  id: string;
+  tenantId?: string;
+  cafeId?: string;
+  amountPerPoint: string | number;
+  minRedeemPoints: number;
+  currency: string;
 }
 
 export interface CafeItem {
   id: string;
   tenantId: string;
+  publicCode?: string | null;
   name: string;
   description: string | null;
   logoUrl: string | null;
   status: 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
   createdAt: string;
+  loyaltyRule?: CafeLoyaltyRuleSummary | null;
   branches?: BranchItem[];
   _count?: {
     branches: number;
