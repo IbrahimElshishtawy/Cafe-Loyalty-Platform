@@ -171,4 +171,52 @@ describe('apiRequest & Authentication Transport Hardening', () => {
     const [, init] = fetchMock.mock.calls[0];
     expect((init.headers as Record<string, string>)['X-Tenant-Id']).toBeUndefined();
   });
+
+  it('AUD-6.1-M1: clears session and notifies expiry once when a retried request still returns 401', async () => {
+    setStoredTenantId('tenant-active');
+    localStorage.setItem('cl_active_cafe_id', 'cafe-active');
+
+    const fetchMock = vi
+      .fn()
+      // 1. Initial request returns 401
+      .mockResolvedValueOnce(jsonResponse({ message: 'Unauthorized' }, 401))
+      // 2. Refresh returns 409 (another tab rotated or logged out)
+      .mockResolvedValueOnce(jsonResponse({ message: 'Conflict' }, 409))
+      // 3. Retried request STILL returns 401 (session revoked)
+      .mockResolvedValueOnce(jsonResponse({ message: 'Unauthorized' }, 401));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const expiredListener = vi.fn();
+    const unsub = onSessionExpired(expiredListener);
+
+    await expect(apiRequest('/dashboard/overview')).rejects.toBeInstanceOf(ApiError);
+    unsub();
+
+    expect(expiredListener).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('cl_active_tenant_id')).toBeNull();
+    expect(localStorage.getItem('cl_active_cafe_id')).toBeNull();
+  });
+
+  it('AUD-6.1-L4: preserves stored session and does not notify expiry on transient network error during refresh', async () => {
+    setStoredTenantId('tenant-keep');
+    localStorage.setItem('cl_active_cafe_id', 'cafe-keep');
+
+    const fetchMock = vi
+      .fn()
+      // 1. Initial request returns 401
+      .mockResolvedValueOnce(jsonResponse({ message: 'Unauthorized' }, 401))
+      // 2. Refresh fails with a transient network error
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const expiredListener = vi.fn();
+    const unsub = onSessionExpired(expiredListener);
+
+    await expect(apiRequest('/dashboard/overview')).rejects.toBeInstanceOf(ApiError);
+    unsub();
+
+    expect(expiredListener).not.toHaveBeenCalled();
+    expect(localStorage.getItem('cl_active_tenant_id')).toBe('tenant-keep');
+    expect(localStorage.getItem('cl_active_cafe_id')).toBe('cafe-keep');
+  });
 });

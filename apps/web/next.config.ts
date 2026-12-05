@@ -12,6 +12,8 @@ const apiOrigin = (() => {
   }
 })();
 
+const isHttpsApiOrigin = apiOrigin.startsWith('https://');
+
 /**
  * Content Security Policy:
  * - `'unsafe-eval'` is strictly isolated to local development (React Fast Refresh / webpack dev)
@@ -44,7 +46,7 @@ const cspDirectives = [
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self'",
-  ...(isDev ? [] : ['upgrade-insecure-requests']),
+  ...(!isDev && isHttpsApiOrigin ? ['upgrade-insecure-requests'] : []),
 ];
 
 const securityHeaders = [

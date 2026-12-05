@@ -2,6 +2,7 @@ import React from 'react';
 import { render, screen, waitFor, act } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthProvider, useAuth } from './auth-provider';
+import { RoleGuard } from '@/components/auth/role-guard';
 import { clearStoredSession, resetSessionExpiredFlag, setStoredTenantId } from '@/services/api';
 import type { UserProfile } from '@/types/api';
 
@@ -312,5 +313,194 @@ describe('AuthProvider Lifecycle, Account Switching & Scope Hardening', () => {
     });
 
     expect(replaceMock).not.toHaveBeenCalled();
+  });
+
+  it('AUD-6.1-M2: preserves /login?reason=expired without RoleGuard overwriting it with /login?next=...', async () => {
+    currentPathname = '/dashboard';
+
+    const ownerProfile: UserProfile = {
+      id: 'u-owner',
+      fullName: 'Owner',
+      email: 'owner@cafe.com',
+      phone: null,
+      platformRole: 'USER',
+      status: 'ACTIVE',
+      tenantMemberships: [
+        {
+          tenantId: 't-1',
+          role: 'OWNER',
+          status: 'ACTIVE',
+          branchId: null,
+          tenant: { id: 't-1', name: 'Cafe', slug: 'cafe', status: 'ACTIVE' },
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/me')) return Promise.resolve(jsonResponse(ownerProfile));
+      if (url.includes('/cafes?limit=50')) {
+        return Promise.resolve(
+          jsonResponse({ data: [], meta: { total: 0, page: 1, limit: 50, totalPages: 1 } }),
+        );
+      }
+      return Promise.resolve(jsonResponse({ message: 'Unauthorized' }, 401));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <AuthProvider>
+        <RoleGuard allowedTenantRoles={['OWNER']}>
+          <div>Protected Owner Content</div>
+        </RoleGuard>
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Protected Owner Content')).toBeInTheDocument();
+    });
+
+    const { apiRequest } = await import('@/services/api');
+    await act(async () => {
+      await expect(apiRequest('/dashboard/overview')).rejects.toThrow();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText('Protected Owner Content')).not.toBeInTheDocument();
+      expect(replaceMock).toHaveBeenCalledWith('/login?reason=expired');
+    });
+
+    expect(replaceMock).toHaveBeenCalledTimes(1);
+    expect(replaceMock).not.toHaveBeenCalledWith(expect.stringContaining('next='));
+  });
+
+  it('AUD-6.1-L4: register clears stale tenant/cafe state before authenticating the new user', async () => {
+    setStoredTenantId('stale-tenant');
+    localStorage.setItem('cl_active_cafe_id', 'stale-cafe');
+
+    const oldUser: UserProfile = {
+      id: 'old-user',
+      fullName: 'Old User',
+      email: 'old@cafe.com',
+      phone: null,
+      platformRole: 'USER',
+      status: 'ACTIVE',
+      tenantMemberships: [
+        {
+          tenantId: 'stale-tenant',
+          role: 'OWNER',
+          status: 'ACTIVE',
+          branchId: null,
+          tenant: { id: 'stale-tenant', name: 'Old', slug: 'old', status: 'ACTIVE' },
+        },
+      ],
+    };
+
+    const newUser: UserProfile = {
+      id: 'new-user',
+      fullName: 'New User',
+      email: 'new@cafe.com',
+      phone: null,
+      platformRole: 'USER',
+      status: 'ACTIVE',
+      tenantMemberships: [],
+    };
+
+    let registered = false;
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/register')) {
+        registered = true;
+        return Promise.resolve(jsonResponse({ user: newUser }));
+      }
+      if (url.includes('/auth/me')) {
+        return Promise.resolve(jsonResponse(registered ? newUser : oldUser));
+      }
+      return Promise.resolve(
+        jsonResponse({ data: [], meta: { total: 0, page: 1, limit: 50, totalPages: 1 } }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let authApi!: ReturnType<typeof useAuth>;
+    render(
+      <AuthProvider>
+        <AuthProbe onContext={(c) => (authApi = c)} />
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id').textContent).toBe('old-user');
+      expect(screen.getByTestId('tenant-id').textContent).toBe('stale-tenant');
+    });
+
+    await act(async () => {
+      await authApi.register({
+        fullName: 'New User',
+        email: 'new@cafe.com',
+        password: 'password123',
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id').textContent).toBe('new-user');
+      expect(screen.getByTestId('tenant-id').textContent).toBe('none');
+    });
+    expect(localStorage.getItem('cl_active_tenant_id')).toBeNull();
+    expect(localStorage.getItem('cl_active_cafe_id')).toBeNull();
+  });
+
+  it('AUD-6.1-L4: logout clears local session state even when /auth/logout fails', async () => {
+    setStoredTenantId('t-1');
+    localStorage.setItem('cl_active_cafe_id', 'c-1');
+
+    const profile: UserProfile = {
+      id: 'u-1',
+      fullName: 'Owner',
+      email: 'owner@cafe.com',
+      phone: null,
+      platformRole: 'USER',
+      status: 'ACTIVE',
+      tenantMemberships: [
+        {
+          tenantId: 't-1',
+          role: 'OWNER',
+          status: 'ACTIVE',
+          branchId: null,
+          tenant: { id: 't-1', name: 'Cafe', slug: 'cafe', status: 'ACTIVE' },
+        },
+      ],
+    };
+
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/auth/me')) return Promise.resolve(jsonResponse(profile));
+      if (url.includes('/auth/logout')) {
+        return Promise.resolve(jsonResponse({ message: 'Server error' }, 500));
+      }
+      return Promise.resolve(
+        jsonResponse({ data: [], meta: { total: 0, page: 1, limit: 50, totalPages: 1 } }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    let authApi!: ReturnType<typeof useAuth>;
+    render(
+      <AuthProvider>
+        <AuthProbe onContext={(c) => (authApi = c)} />
+      </AuthProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id').textContent).toBe('u-1');
+    });
+
+    await act(async () => {
+      await authApi.logout();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id').textContent).toBe('none');
+      expect(screen.getByTestId('tenant-id').textContent).toBe('none');
+    });
+    expect(localStorage.getItem('cl_active_tenant_id')).toBeNull();
+    expect(localStorage.getItem('cl_active_cafe_id')).toBeNull();
   });
 });

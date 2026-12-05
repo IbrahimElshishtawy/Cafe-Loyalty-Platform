@@ -276,13 +276,21 @@ export async function apiRequest<T>(
     inMemoryCsrfToken = nextCsrf;
   }
 
-  if (res.status === 401 && !options.skipAuth && !_retried) {
-    const outcome = await tryRefreshToken();
-    if (outcome === 'refreshed') {
-      return apiRequest<T>(path, options, true);
-    }
-    if (outcome === 'expired' && !options.suppressSessionExpired) {
-      notifySessionExpired();
+  if (res.status === 401 && !options.skipAuth) {
+    if (!_retried) {
+      const outcome = await tryRefreshToken();
+      if (outcome === 'refreshed') {
+        return apiRequest<T>(path, options, true);
+      }
+      if (outcome === 'expired' && !options.suppressSessionExpired) {
+        notifySessionExpired();
+      }
+    } else {
+      // Retried request still received 401 (e.g., concurrent tab logged out or revoked family)
+      clearStoredSession();
+      if (!options.suppressSessionExpired) {
+        notifySessionExpired();
+      }
     }
   }
 

@@ -61,6 +61,8 @@ export interface SessionSnapshot {
 interface AuthContextValue {
   user: UserProfile | null;
   loading: boolean;
+  /** True when the active session expired permanently and AuthProvider is handling the /login?reason=expired redirect. */
+  sessionExpired: boolean;
   /** Filtered list of ACTIVE memberships belonging to ACTIVE or TRIAL tenants. */
   activeMemberships: TenantMembershipSummary[];
   activeTenantId: string | null;
@@ -107,6 +109,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const [user, setUser] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [sessionExpired, setSessionExpired] = useState(false);
   const [activeTenantId, setActiveTenantIdState] = useState<string | null>(null);
   const [cafes, setCafes] = useState<CafeItem[]>([]);
   const [selectedCafeId, setSelectedCafeIdState] = useState<string | null>(null);
@@ -218,6 +221,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         tenantId: null,
       });
       redirectingExpiredRef.current = false;
+      setSessionExpired(false);
       resetSessionExpiredFlag();
       setUser(profile);
 
@@ -270,6 +274,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     return onSessionExpired(() => {
       resetLocalState();
+      setSessionExpired(true);
       setLoading(false);
 
       const currentPath = pathnameRef.current;
@@ -417,6 +422,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   ): Promise<SessionSnapshot> => {
     // Clear any prior user/tenant/cafe/branch state before switching accounts.
     resetLocalState();
+    setSessionExpired(false);
     resetSessionExpiredFlag();
     redirectingExpiredRef.current = false;
 
@@ -438,6 +444,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }): Promise<SessionSnapshot> => {
     // Clear any prior user/tenant/cafe/branch state before registering a new account.
     resetLocalState();
+    setSessionExpired(false);
     resetSessionExpiredFlag();
     redirectingExpiredRef.current = false;
 
@@ -463,6 +470,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // ignore logout error — always clear local session state
     } finally {
       resetLocalState();
+      setSessionExpired(false);
     }
   };
 
@@ -478,6 +486,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       value={{
         user,
         loading,
+        sessionExpired,
         activeMemberships,
         activeTenantId,
         activeTenant,

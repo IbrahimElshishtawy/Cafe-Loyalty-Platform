@@ -42,7 +42,7 @@ export function RoleGuard({
 }: RoleGuardProps) {
   const router = useRouter();
   const pathname = usePathname();
-  const { user, activeTenant, loading } = useAuth();
+  const { user, activeTenant, loading, sessionExpired } = useAuth();
 
   const authorized = useMemo(() => {
     if (!user) return false;
@@ -98,6 +98,10 @@ export function RoleGuard({
     if (loading) return;
 
     if (!user) {
+      // Do not overwrite AuthProvider's `/login?reason=expired` redirect when session expired.
+      if (sessionExpired) {
+        return;
+      }
       const nextParam =
         pathname && pathname !== '/login'
           ? `?next=${encodeURIComponent(pathname)}`
@@ -115,7 +119,7 @@ export function RoleGuard({
         router.replace(target);
       }
     }
-  }, [loading, user, authorized, unauthorizedRedirect, activeTenant, pathname, router]);
+  }, [loading, user, sessionExpired, authorized, unauthorizedRedirect, activeTenant, pathname, router]);
 
   if (loading || !user || !authorized) {
     return (

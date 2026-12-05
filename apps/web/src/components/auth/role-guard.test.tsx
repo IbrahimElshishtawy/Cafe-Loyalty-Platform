@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RoleGuard } from './role-guard';
+import { AdminShell } from '@/components/layout/admin-shell';
 import { AppShell } from '@/components/layout/app-shell';
 import { ManagerShell } from '@/components/layout/manager-shell';
 import { Permission } from '@/lib/permissions';
@@ -29,6 +30,7 @@ function makeBaseAuth(overrides: Record<string, unknown> = {}) {
   return {
     user: null,
     loading: false,
+    sessionExpired: false,
     activeMemberships: [],
     activeTenantId: null,
     activeTenant: null,
@@ -269,5 +271,56 @@ describe('RoleGuard Behavior & Role-Scoped Shells', () => {
     expect(links).not.toContain('/dashboard/branches');
     expect(links).not.toContain('/manager');
     expect(links).not.toContain('/admin');
+  });
+
+  it('AUD-6.1-M2: RoleGuard does not issue /login?next= redirect while sessionExpired is true', () => {
+    mockedPathname = '/dashboard/branches';
+    mockedAuthState = makeBaseAuth({
+      user: null,
+      loading: false,
+      sessionExpired: true,
+    });
+
+    render(
+      <RoleGuard allowedTenantRoles={['OWNER']}>
+        <div>Protected Content</div>
+      </RoleGuard>,
+    );
+
+    expect(screen.queryByText('Protected Content')).not.toBeInTheDocument();
+    expect(replaceMock).not.toHaveBeenCalled();
+  });
+
+  it('AUD-6.1-L4: AdminShell clears stale activeTenantId on mount', async () => {
+    const clearTenantContextMock = vi.fn();
+    const adminUser: UserProfile = {
+      id: 'u-admin',
+      fullName: 'Super Admin',
+      email: 'admin@platform.com',
+      phone: null,
+      platformRole: 'SUPER_ADMIN',
+      status: 'ACTIVE',
+    };
+
+    mockedPathname = '/admin';
+    mockedAuthState = makeBaseAuth({
+      user: adminUser,
+      isPlatformAdmin: true,
+      effectiveRole: 'SUPER_ADMIN',
+      activeTenantId: 'stale-tenant-uuid',
+      clearTenantContext: clearTenantContextMock,
+    });
+
+    render(
+      <AppPreferencesProvider>
+        <AdminShell>
+          <div>Admin Content</div>
+        </AdminShell>
+      </AppPreferencesProvider>,
+    );
+
+    await waitFor(() => {
+      expect(clearTenantContextMock).toHaveBeenCalledTimes(1);
+    });
   });
 });
