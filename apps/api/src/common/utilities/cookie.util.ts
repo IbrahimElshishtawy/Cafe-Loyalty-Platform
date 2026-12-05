@@ -5,6 +5,7 @@ import { generateSecureToken } from './crypto.util';
 export const ACCESS_COOKIE_NAME = 'cl_access';
 export const REFRESH_COOKIE_NAME = 'cl_refresh';
 export const CSRF_COOKIE_NAME = 'cl_csrf';
+export const CUSTOMER_SESSION_COOKIE_NAME = 'cl_cust_session';
 
 export function parseCookies(cookieHeader?: string): Record<string, string> {
   if (!cookieHeader) return {};
@@ -76,6 +77,52 @@ export function clearAuthCookies(res: Response): void {
     secure: isProd,
     sameSite: 'lax',
     path: '/api/v1/auth',
+  });
+
+  res.clearCookie(CSRF_COOKIE_NAME, {
+    httpOnly: false,
+    secure: isProd,
+    sameSite: 'lax',
+    path: '/',
+  });
+}
+
+export function setCustomerSessionCookies(
+  res: Response,
+  sessionToken: string,
+  maxAgeMs: number = 30 * 24 * 60 * 60 * 1000,
+): string {
+  const isProd = process.env.NODE_ENV === 'production';
+  const csrfToken = generateSecureToken(24);
+
+  res.cookie(CUSTOMER_SESSION_COOKIE_NAME, sessionToken, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: maxAgeMs,
+  });
+
+  res.cookie(CSRF_COOKIE_NAME, csrfToken, {
+    httpOnly: false,
+    secure: isProd,
+    sameSite: 'lax',
+    path: '/',
+    maxAge: maxAgeMs,
+  });
+
+  res.setHeader('X-CSRF-Token', csrfToken);
+  return csrfToken;
+}
+
+export function clearCustomerSessionCookies(res: Response): void {
+  const isProd = process.env.NODE_ENV === 'production';
+
+  res.clearCookie(CUSTOMER_SESSION_COOKIE_NAME, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: 'lax',
+    path: '/',
   });
 
   res.clearCookie(CSRF_COOKIE_NAME, {

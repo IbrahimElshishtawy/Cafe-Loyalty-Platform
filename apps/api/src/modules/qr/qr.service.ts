@@ -273,6 +273,12 @@ export class QrService {
       id: existing.id,
       branchId: branch.id,
       cafeId: branch.cafeId,
+      cafePublicCode: branch.cafe.publicCode,
+      branchPublicCode: branch.publicCode,
+      publicCheckinPath:
+        branch.cafe.publicCode && branch.publicCode
+          ? `/c/${branch.cafe.publicCode}/${branch.publicCode}`
+          : null,
       tokenType: existing.tokenType,
       qrCode: decryptTokenWithKeyring(existing.tokenCiphertext, this.keyring),
       createdAt: existing.createdAt,

@@ -14,7 +14,7 @@ import {
 import { useAppPreferences } from '@/providers/app-provider';
 import { useAuth } from '@/providers/auth-provider';
 import { apiRequest, formatApiError, isAbortError } from '@/services/api';
-import { BranchItem, BranchQrResponse, PaginatedResponse } from '@/types/api';
+import { BranchItem, BranchQrResponse, IssuedVisitPassResponse, PaginatedResponse } from '@/types/api';
 
 export default function QrManagementPage() {
   const { t } = useAppPreferences();
@@ -27,6 +27,10 @@ export default function QrManagementPage() {
   const [pageError, setPageError] = useState<string | null>(null);
   const [reissueOpen, setReissueOpen] = useState(false);
   const [actionLoading, setActionLoading] = useState(false);
+  const [fallbackCodeInput, setFallbackCodeInput] = useState('');
+  const [issuedPass, setIssuedPass] = useState<IssuedVisitPassResponse | null>(null);
+  const [fallbackError, setFallbackError] = useState<string | null>(null);
+  const [fallbackLoading, setFallbackLoading] = useState(false);
   const branchReqSeqRef = useRef(0);
   const qrReqSeqRef = useRef(0);
   const branchAbortRef = useRef<AbortController | null>(null);
@@ -151,7 +155,34 @@ export default function QrManagementPage() {
     }
   };
 
+  const handleIssueFallbackPass = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!fallbackCodeInput.trim()) return;
+    setFallbackLoading(true);
+    setFallbackError(null);
+    setIssuedPass(null);
+    try {
+      const res = await apiRequest<IssuedVisitPassResponse>(
+        '/checkin/fallback/issue-pass',
+        {
+          method: 'POST',
+          body: { fallbackCode: fallbackCodeInput.trim() },
+        },
+      );
+      setIssuedPass(res);
+      setFallbackCodeInput('');
+    } catch (err) {
+      setFallbackError(formatApiError(err, t));
+    } finally {
+      setFallbackLoading(false);
+    }
+  };
+
   const selectedBranch = branches.find((b) => b.id === selectedBranchId);
+  const publicCheckinUrl =
+    qrData?.publicCheckinPath && typeof window !== 'undefined'
+      ? `${window.location.origin}${qrData.publicCheckinPath}`
+      : qrData?.publicCheckinPath ?? qrData?.qrCode ?? '';
 
   return (
     <div>
@@ -244,7 +275,7 @@ export default function QrManagementPage() {
 
           <div className="my-6 inline-block rounded-[20px] border-2 border-[#D9A86C]/50 bg-white p-5 shadow-xs">
             <QRCodeSVG
-              value={qrData.qrCode}
+              value={publicCheckinUrl || qrData.qrCode}
               size={220}
               fgColor="#3B2A22"
               bgColor="#FFFFFF"
@@ -259,20 +290,70 @@ export default function QrManagementPage() {
             )}
           </p>
           <p className="no-print mt-3 break-all rounded-[10px] bg-[var(--surface-muted)] px-3 py-2 font-mono text-[11px] text-[var(--text-secondary)]">
-            {qrData.qrCode}
+            {publicCheckinUrl || qrData.qrCode}
           </p>
 
           <div className="no-print mt-4 flex items-center justify-center gap-2 text-xs text-[var(--text-secondary)]">
             <ShieldAlert className="h-4 w-4 text-[var(--accent)]" />
             <span>
               {t(
-                'رمز عشوائي مشفر لا يكشف أي بيانات داخلية',
-                'Opaque cryptographic token — exposes zero internal IDs',
+                'رابط عام بدون أسرار — لا يكشف أي بيانات داخلية',
+                'Secret-free public URL — exposes zero internal IDs or secrets',
               )}
             </span>
           </div>
         </div>
       )}
+
+      {/* Cashier Fallback Approval Panel */}
+      <div className="no-print mx-auto mt-8 max-w-md rounded-[24px] border border-[var(--border)] bg-[var(--surface)] p-6 shadow-sm">
+        <h3 className="text-base font-bold text-[var(--text-primary)]">
+          {t('مساعدة الكاشير (تصريح زيارة مؤقت)', 'Cashier Fallback — Issue Visit Pass')}
+        </h3>
+        <p className="mt-1 text-xs text-[var(--text-secondary)]">
+          {t(
+            'أدخل رمز المساعدة المؤقت المعروض على شاشة العميل لإصدار تصريح زيارة صالح لمرة واحدة.',
+            'Enter the customer’s temporary fallback QR code to issue a single-use, branch-scoped Visit Pass.',
+          )}
+        </p>
+
+        <form onSubmit={handleIssueFallbackPass} className="mt-4 space-y-3">
+          <input
+            type="text"
+            value={fallbackCodeInput}
+            onChange={(e) => setFallbackCodeInput(e.target.value)}
+            placeholder="fb_..."
+            className="h-11 w-full rounded-[12px] border border-[var(--border)] bg-[var(--bg)] px-3.5 font-mono text-xs"
+          />
+          <Button
+            type="submit"
+            disabled={fallbackLoading || !fallbackCodeInput.trim()}
+            className="w-full"
+          >
+            {fallbackLoading
+              ? t('جاري التحقق...', 'Validating...')
+              : t('تأكيد الزيارة وإصدار التصريح', 'Confirm Visit & Issue Pass')}
+          </Button>
+        </form>
+
+        {fallbackError && (
+          <p className="mt-3 text-xs text-red-600">{fallbackError}</p>
+        )}
+
+        {issuedPass && (
+          <div className="mt-4 rounded-2xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs">
+            <p className="font-bold text-emerald-700 dark:text-emerald-300">
+              {t(
+                `تم إصدار تصريح الزيارة للعميل: ${issuedPass.customerDisplayName}`,
+                `Visit Pass issued for: ${issuedPass.customerDisplayName}`,
+              )}
+            </p>
+            <p className="mt-1.5 font-mono break-all text-[11px] text-[var(--text-primary)]">
+              {issuedPass.passToken}
+            </p>
+          </div>
+        )}
+      </div>
 
       <ConfirmDialog
         open={reissueOpen}

@@ -4,6 +4,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { CafeStatus, TenantRole } from '@prisma/client';
+import { randomBytes } from 'crypto';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
 import {
@@ -80,11 +81,16 @@ export class BranchesService {
           data: {
             tenantId,
             cafeId: cafe.id,
+            publicCode: `br_${randomBytes(6).toString('hex')}`,
             name: dto.name.trim(),
             address: dto.address?.trim() ?? null,
             latitude: dto.latitude ?? null,
             longitude: dto.longitude ?? null,
             geofenceRadius: dto.geofenceRadius ?? 200,
+            checkinRadiusMeters: dto.checkinRadiusMeters ?? 50,
+            checkinMaxAccuracyMeters: dto.checkinMaxAccuracyMeters ?? 50,
+            checkinMaxLocationAgeSeconds: dto.checkinMaxLocationAgeSeconds ?? 15,
+            checkinChallengeTtlSeconds: dto.checkinChallengeTtlSeconds ?? 120,
           },
         });
 
@@ -174,6 +180,18 @@ export class BranchesService {
         ...(dto.longitude !== undefined ? { longitude: dto.longitude } : {}),
         ...(dto.geofenceRadius !== undefined
           ? { geofenceRadius: dto.geofenceRadius }
+          : {}),
+        ...(dto.checkinRadiusMeters !== undefined
+          ? { checkinRadiusMeters: dto.checkinRadiusMeters }
+          : {}),
+        ...(dto.checkinMaxAccuracyMeters !== undefined
+          ? { checkinMaxAccuracyMeters: dto.checkinMaxAccuracyMeters }
+          : {}),
+        ...(dto.checkinMaxLocationAgeSeconds !== undefined
+          ? { checkinMaxLocationAgeSeconds: dto.checkinMaxLocationAgeSeconds }
+          : {}),
+        ...(dto.checkinChallengeTtlSeconds !== undefined
+          ? { checkinChallengeTtlSeconds: dto.checkinChallengeTtlSeconds }
           : {}),
         ...(dto.status !== undefined ? { status: dto.status } : {}),
       },

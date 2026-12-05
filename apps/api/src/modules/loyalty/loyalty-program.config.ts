@@ -9,6 +9,7 @@ import {
 export interface PointsProgramConfig {
   amountPerPoint: string;
   pointsPerUnit: number;
+  pointsPerVisit?: number;
   minPurchaseAmount: string;
   roundingPolicy: RoundingPolicy;
   pointsExpiryDays: number | null;
@@ -145,9 +146,21 @@ export function validateProgramConfiguration(
       maxRedeemPointsPerPurchase = maxPts;
     }
 
+    let pointsPerVisit: number | undefined;
+    if (cfg.pointsPerVisit !== undefined && cfg.pointsPerVisit !== null) {
+      const ppv = Number(cfg.pointsPerVisit);
+      if (!Number.isInteger(ppv) || ppv < 1) {
+        throw new BadRequestException(
+          'configuration.pointsPerVisit must be an integer >= 1',
+        );
+      }
+      pointsPerVisit = ppv;
+    }
+
     return {
       amountPerPoint,
       pointsPerUnit,
+      ...(pointsPerVisit !== undefined ? { pointsPerVisit } : {}),
       minPurchaseAmount,
       roundingPolicy,
       pointsExpiryDays,

@@ -102,7 +102,7 @@ export class AuthService {
       },
     });
 
-    if (!user) {
+    if (!user || !user.passwordHash || user.isAnonymous) {
       throw new UnauthorizedException('Invalid credentials');
     }
 

@@ -182,9 +182,98 @@ export interface BranchQrResponse {
   id: string;
   branchId: string;
   cafeId: string;
+  cafePublicCode?: string | null;
+  branchPublicCode?: string | null;
+  publicCheckinPath?: string | null;
   tokenType: string;
   qrCode: string;
   createdAt: string;
+}
+
+export interface PublicQrLandingResponse {
+  cafe: {
+    publicCode: string;
+    name: string;
+    description: string | null;
+    logoUrl: string | null;
+  };
+  branch: {
+    publicCode: string;
+    name: string;
+    address: string | null;
+    gpsConfigured: boolean;
+  };
+  loyaltyProgram: {
+    active: boolean;
+    name: string | null;
+    type: LoyaltyProgramType | null;
+    version: number | null;
+    pointsPerVisit: number;
+  };
+  checkinConfig: {
+    allowedRadiusMeters: number;
+    maxAccuracyMeters: number;
+    maxLocationAgeSeconds: number;
+    challengeTtlSeconds: number;
+  };
+}
+
+export interface CustomerSessionState {
+  authenticated: boolean;
+  isPreSession: boolean;
+  customer: {
+    displayName: string;
+    isAnonymous: boolean;
+    createdAt: string | null;
+  } | null;
+  expiresAt: string | null;
+}
+
+export interface VisitChallengeResponse {
+  challengeId: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  cafeName: string;
+  branchName: string;
+  checkinConfig: {
+    allowedRadiusMeters: number;
+    maxAccuracyMeters: number;
+    maxLocationAgeSeconds: number;
+  };
+}
+
+export interface CheckinSuccessResponse {
+  visit: {
+    id: string;
+    status: string;
+    verificationMethod: string;
+    confirmedAt: string;
+    cafe: { id: string; name: string; publicCode: string | null };
+    branch: { id: string; name: string; publicCode: string | null };
+    pointsAwarded: number;
+    visitsAwarded: number;
+  };
+  customer: {
+    displayName: string;
+  };
+  newPointsBalance: number | null;
+  idempotentReplay: boolean;
+}
+
+export interface FallbackQrResponse {
+  challengeId: string;
+  fallbackCode: string;
+  expiresAt: string;
+}
+
+export interface IssuedVisitPassResponse {
+  passId: string;
+  passToken: string;
+  expiresAt: string;
+  ttlSeconds: number;
+  branchId: string;
+  cafeId: string;
+  customerDisplayName: string;
 }
 
 export interface TenantMemberItem {

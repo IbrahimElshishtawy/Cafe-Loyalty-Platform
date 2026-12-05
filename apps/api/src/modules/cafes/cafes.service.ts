@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { TenantRole } from '@prisma/client';
+import { randomBytes } from 'crypto';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
 import {
@@ -23,6 +24,7 @@ export class CafesService {
       const created = await tx.cafe.create({
         data: {
           tenantId,
+          publicCode: `cf_${randomBytes(6).toString('hex')}`,
           name: dto.name.trim(),
           description: dto.description?.trim() ?? null,
           logoUrl: dto.logoUrl ?? null,

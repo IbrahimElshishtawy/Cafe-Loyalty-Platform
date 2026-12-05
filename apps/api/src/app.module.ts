@@ -12,6 +12,8 @@ import { AuditModule } from './modules/audit/audit.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { BranchesModule } from './modules/branches/branches.module';
 import { CafesModule } from './modules/cafes/cafes.module';
+import { CheckinModule } from './modules/checkin/checkin.module';
+import { CustomerAuthModule } from './modules/customer-auth/customer-auth.module';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { HealthModule } from './modules/health/health.module';
 import { LoyaltyModule } from './modules/loyalty/loyalty.module';
@@ -53,12 +55,14 @@ import { VisitsModule } from './modules/visits/visits.module';
     AuditModule,
     HealthModule,
     AuthModule,
+    CustomerAuthModule,
     TenantsModule,
     CafesModule,
     BranchesModule,
     MembershipsModule,
     QrModule,
     VisitsModule,
+    CheckinModule,
     LoyaltyModule,
     RewardsModule,
     PurchasesModule,
