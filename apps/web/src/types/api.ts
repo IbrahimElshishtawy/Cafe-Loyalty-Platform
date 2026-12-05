@@ -84,6 +84,7 @@ export interface CafeItem {
   logoUrl: string | null;
   status: 'ACTIVE' | 'INACTIVE' | 'SUSPENDED';
   createdAt: string;
+  updatedAt?: string;
   loyaltyRule?: CafeLoyaltyRuleSummary | null;
   branches?: BranchItem[];
   _count?: {

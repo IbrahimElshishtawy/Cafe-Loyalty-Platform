@@ -88,6 +88,7 @@ interface AuthContextValue {
   setActiveCafeId: (cafeId: string | null) => void;
   setActiveBranchId: (branchId: string | null) => void;
   clearTenantContext: () => void;
+  refreshCafes: () => Promise<CafeItem[]>;
   refreshSession: () => Promise<SessionSnapshot>;
   login: (identifier: string, password: string) => Promise<SessionSnapshot>;
   register: (payload: {
@@ -118,6 +119,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const contextLoadSeqRef = useRef(0);
   const redirectingExpiredRef = useRef(false);
+  const selectedCafeIdRef = useRef<string | null>(selectedCafeId);
+  selectedCafeIdRef.current = selectedCafeId;
 
   const resetLocalState = useCallback(() => {
     contextLoadSeqRef.current++;
@@ -155,6 +158,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             ? localStorage.getItem('cl_active_branch_id')
             : null;
         const matched = res.data.find((b) => b.id === savedBranch) ?? null;
+        if (!matched && typeof window !== 'undefined') {
+          localStorage.removeItem('cl_active_branch_id');
+        }
         setSelectedBranchIdState(matched ? matched.id : null);
       } catch {
         if (seq !== contextLoadSeqRef.current) return;
@@ -188,7 +194,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           typeof window !== 'undefined'
             ? localStorage.getItem('cl_active_cafe_id')
             : null;
-        const matched = res.data.find((c) => c.id === savedCafe) ?? res.data[0] ?? null;
+        const matched =
+          res.data.find((c) => c.id === savedCafe && c.status === 'ACTIVE') ??
+          res.data.find((c) => c.id === savedCafe) ??
+          res.data.find((c) => c.status === 'ACTIVE') ??
+          res.data[0] ??
+          null;
 
         if (matched) {
           setSelectedCafeIdState(matched.id);
@@ -200,6 +211,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setSelectedCafeIdState(null);
           setBranches([]);
           setSelectedBranchIdState(lockedBranchId);
+          if (typeof window !== 'undefined') {
+            localStorage.removeItem('cl_active_cafe_id');
+            localStorage.removeItem('cl_active_branch_id');
+          }
         }
       } catch {
         if (seq !== contextLoadSeqRef.current) return;
@@ -320,6 +335,102 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       localStorage.removeItem('cl_active_branch_id');
     }
   }, []);
+
+  /**
+   * Refreshes the active tenant's cafe list from the backend without forcing a full
+   * `/auth/me` reload or logout/login:
+   * - Preserves the current `selectedCafeId` when it remains present and ACTIVE.
+   * - Preserves `null` ("All Cafes") for Owners/Platform Admins when already `null`.
+   * - Clears dependent branch selection and falls back safely when the previously
+   *   selected cafe is removed or no longer ACTIVE.
+   */
+  const refreshCafes = useCallback(async (): Promise<CafeItem[]> => {
+    if (!activeTenantId) {
+      contextLoadSeqRef.current++;
+      setCafes([]);
+      setSelectedCafeIdState(null);
+      setBranches([]);
+      setSelectedBranchIdState(null);
+      return [];
+    }
+
+    const seq = ++contextLoadSeqRef.current;
+    const lockedBranchId = assignedBranchId;
+
+    try {
+      const res = await apiRequest<PaginatedResponse<CafeItem>>(
+        '/cafes?limit=50',
+        { tenantId: activeTenantId },
+      );
+      if (seq !== contextLoadSeqRef.current) return [];
+
+      setCafes(res.data);
+
+      const currentSelectedId = selectedCafeIdRef.current;
+
+      // Preserve explicit "All Cafes" (`null`) for Owners / Platform Admins.
+      if (currentSelectedId === null && (isOwner || isPlatformAdmin)) {
+        setBranches([]);
+        setSelectedBranchIdState(lockedBranchId);
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem('cl_active_cafe_id');
+          localStorage.removeItem('cl_active_branch_id');
+        }
+        return res.data;
+      }
+
+      const currentCafe = currentSelectedId
+        ? res.data.find((c) => c.id === currentSelectedId) ?? null
+        : null;
+
+      if (currentCafe && currentCafe.status === 'ACTIVE') {
+        // Keep current active cafe selection intact; verify branches against backend.
+        await loadBranchesForCafe(
+          activeTenantId,
+          currentCafe.id,
+          seq,
+          lockedBranchId,
+        );
+        return res.data;
+      }
+
+      // Previously selected cafe is missing or no longer ACTIVE: clear dependent branch state.
+      if (typeof window !== 'undefined') {
+        localStorage.removeItem('cl_active_branch_id');
+      }
+      setSelectedBranchIdState(lockedBranchId);
+
+      const fallback = res.data.find((c) => c.status === 'ACTIVE') ?? null;
+      if (fallback) {
+        setSelectedCafeIdState(fallback.id);
+        if (typeof window !== 'undefined') {
+          localStorage.setItem('cl_active_cafe_id', fallback.id);
+        }
+        await loadBranchesForCafe(
+          activeTenantId,
+          fallback.id,
+          seq,
+          lockedBranchId,
+        );
+      } else {
+        setSelectedCafeIdState(null);
+        setBranches([]);
+        if (typeof window !== 'undefined') {
+          localStorage.removeItem('cl_active_cafe_id');
+        }
+      }
+
+      return res.data;
+    } catch {
+      return [];
+    }
+  }, [
+    activeTenantId,
+    assignedBranchId,
+    isOwner,
+    isPlatformAdmin,
+    loadBranchesForCafe,
+  ]);
 
   const setActiveTenantId = useCallback(
     (tenantId: string | null) => {
@@ -476,6 +587,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const activeCafe =
     (selectedCafeId ? cafes.find((c) => c.id === selectedCafeId) : null) ??
+    cafes.find((c) => c.status === 'ACTIVE') ??
     cafes[0] ??
     null;
 
@@ -507,6 +619,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setActiveCafeId,
         setActiveBranchId,
         clearTenantContext,
+        refreshCafes,
         refreshSession,
         login,
         register,
