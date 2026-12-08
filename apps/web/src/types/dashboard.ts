@@ -349,7 +349,7 @@ export interface CreateCafePayload {
   name: string;
   description?: string;
   logoUrl?: string;
-  amountPerPoint?: number;
+  amountPerPoint?: string;
   minRedeemPoints?: number;
   currency?: string;
 }

@@ -1,5 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { TenantRole } from '@prisma/client';
+import { Prisma, TenantRole } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { AuthenticatedUser } from '../../common/decorators/current-user.decorator';
 import { PrismaService } from '../../database/prisma.service';
@@ -35,7 +35,10 @@ export class CafesService {
         data: {
           tenantId,
           cafeId: created.id,
-          amountPerPoint: dto.amountPerPoint ?? 10,
+          amountPerPoint:
+            dto.amountPerPoint !== undefined
+              ? new Prisma.Decimal(dto.amountPerPoint)
+              : new Prisma.Decimal('10.00'),
           minRedeemPoints: dto.minRedeemPoints ?? 50,
           currency: dto.currency ?? 'EGP',
         },
@@ -147,8 +150,16 @@ export class CafesService {
       actor,
       staffRole,
       staffBranchId,
-      'update cafe-level settings or status',
+      'update cafe-level settings',
     );
+
+    if (dto.status !== undefined) {
+      this.staffAuth.assertOwnerOrPlatformAdmin(
+        actor,
+        staffRole,
+        'change cafe status',
+      );
+    }
 
     const existing = await this.prisma.cafe.findFirst({
       where: { id: cafeId, tenantId, deletedAt: null },

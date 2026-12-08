@@ -85,7 +85,10 @@ export class CafesController {
 
   @Patch(':cafeId')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
-  @ApiOperation({ summary: 'Update cafe details (OWNER or tenant-wide MANAGER only)' })
+  @ApiOperation({
+    summary:
+      'Update cafe details (OWNER or tenant-wide MANAGER for metadata; OWNER/SUPER_ADMIN only for status)',
+  })
   update(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,

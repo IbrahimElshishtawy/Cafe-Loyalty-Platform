@@ -80,22 +80,40 @@ export function CafeManagementPage() {
     },
   );
 
+  const refreshAfterMutation = async () => {
+    const [, refreshResult] = await Promise.allSettled([
+      refetch(),
+      refreshCafes({ throwOnError: true }),
+    ]);
+
+    if (refreshResult.status === 'rejected') {
+      pushToast({
+        variant: 'warning',
+        title: t('تعذر تحديث سياق الكافيهات', 'Cafe context refresh failed'),
+        description: t(
+          'تم حفظ التغيير بنجاح، لكن قد تكون قائمة الكافيهات النشطة غير محدثة. يرجى تحديث الصفحة.',
+          'Your change was saved, but the active cafe context may be stale. Please refresh.',
+        ),
+      });
+    }
+  };
+
   const handleCreated = async (created: CafeItem) => {
-    await Promise.all([refetch(), refreshCafes()]);
     pushToast({
       variant: 'success',
       title: t('تم إنشاء الكافيه بنجاح', 'Cafe created successfully'),
       description: created.name,
     });
+    await refreshAfterMutation();
   };
 
   const handleUpdated = async (updated: CafeItem) => {
-    await Promise.all([refetch(), refreshCafes()]);
     pushToast({
       variant: 'success',
       title: t('تم تحديث بيانات الكافيه', 'Cafe updated successfully'),
       description: updated.name,
     });
+    await refreshAfterMutation();
   };
 
   if (!activeTenantId) {

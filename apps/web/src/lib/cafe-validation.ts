@@ -34,6 +34,8 @@ export const VALID_CAFE_STATUSES: readonly CafeStatus[] = [
 const DECIMAL_MONEY_REGEX = /^\d+(?:\.\d{1,2})?$/;
 const POSITIVE_INT_REGEX = /^\d+$/;
 const ISO_CURRENCY_REGEX = /^[A-Z]{3}$/;
+const MIN_AMOUNT_PER_POINT_MINOR = BigInt(100); // 1.00
+const MAX_AMOUNT_PER_POINT_MINOR = BigInt('9999999999'); // 99999999.99 (Decimal(10, 2))
 
 export function isValidHttpUrl(raw: string): boolean {
   try {
@@ -45,33 +47,35 @@ export function isValidHttpUrl(raw: string): boolean {
 }
 
 /**
- * Decimal-safe validation for `amountPerPoint` (>= 1, max 2 decimal places)
- * without performing floating-point arithmetic.
+ * Exact decimal-safe validation for `amountPerPoint` (`1.00`..`99999999.99`, max 2
+ * decimal places) matching PostgreSQL `Decimal(10, 2)` without using JS `Number`.
  */
-export function parseDecimalAmountAtLeastOne(raw: string): {
+export function parseDecimalAmountPerPoint(raw: string): {
   valid: boolean;
-  numericValue?: number;
+  decimalValue?: string;
 } {
   const trimmed = raw.trim();
   if (!DECIMAL_MONEY_REGEX.test(trimmed)) {
     return { valid: false };
   }
 
-  const [intPart] = trimmed.split('.');
+  const [intPart, rawFrac = ''] = trimmed.split('.');
+  const fracPart = rawFrac.padEnd(2, '0');
   try {
-    if (BigInt(intPart) < BigInt(1)) {
+    const minor = BigInt(intPart) * BigInt(100) + BigInt(fracPart);
+    if (minor < MIN_AMOUNT_PER_POINT_MINOR || minor > MAX_AMOUNT_PER_POINT_MINOR) {
       return { valid: false };
     }
   } catch {
     return { valid: false };
   }
 
-  const numericValue = Number(trimmed);
-  if (!Number.isFinite(numericValue) || numericValue < 1) {
-    return { valid: false };
-  }
+  // Normalize leading zeros in integer part while preserving exact fractional digits
+  const normalizedInt = intPart.replace(/^0+(?=\d)/, '');
+  const decimalValue =
+    trimmed.includes('.') ? `${normalizedInt}.${rawFrac}` : normalizedInt;
 
-  return { valid: true, numericValue };
+  return { valid: true, decimalValue };
 }
 
 export function normalizeCurrencyInput(raw: string): string {
@@ -99,17 +103,17 @@ export function validateCreateCafeForm(
     );
   }
 
-  let parsedAmountPerPoint: number | undefined;
+  let parsedAmountPerPoint: string | undefined;
   const trimmedAmount = values.amountPerPoint.trim();
   if (trimmedAmount) {
-    const result = parseDecimalAmountAtLeastOne(trimmedAmount);
-    if (!result.valid || result.numericValue === undefined) {
+    const result = parseDecimalAmountPerPoint(trimmedAmount);
+    if (!result.valid || result.decimalValue === undefined) {
       errors.amountPerPoint = t(
-        'يجب أن يكون المبلغ لكل نقطة رقماً لا يقل عن 1 وبحد أقصى منزلتين عشريتين.',
-        'Amount per point must be a decimal number of at least 1 (up to 2 decimal places).',
+        'يجب أن يكون المبلغ لكل نقطة بين 1.00 و 99999999.99 وبحد أقصى منزلتين عشريتين.',
+        'Amount per point must be between 1.00 and 99999999.99 (up to 2 decimal places).',
       );
     } else {
-      parsedAmountPerPoint = result.numericValue;
+      parsedAmountPerPoint = result.decimalValue;
     }
   }
 

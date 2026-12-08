@@ -258,6 +258,28 @@ export class StaffAuthorizationService {
       `Branch-scoped staff are not authorized to ${actionDescription}`,
     );
   }
+
+  /**
+   * Ensures caller is OWNER or SUPER_ADMIN (explicitly rejects tenant-wide
+   * MANAGER, branch-locked MANAGER, CASHIER, and USER).
+   */
+  assertOwnerOrPlatformAdmin(
+    actor: AuthenticatedUser,
+    staffRole: TenantRole | 'SUPER_ADMIN',
+    actionDescription = 'perform owner-only actions',
+  ): void {
+    if (
+      actor.platformRole === PlatformRole.SUPER_ADMIN ||
+      staffRole === 'SUPER_ADMIN' ||
+      staffRole === TenantRole.OWNER
+    ) {
+      return;
+    }
+
+    throw new ForbiddenException(
+      `Only tenant owners are authorized to ${actionDescription}`,
+    );
+  }
 }
 
 export async function runWithTxRetry<T>(
