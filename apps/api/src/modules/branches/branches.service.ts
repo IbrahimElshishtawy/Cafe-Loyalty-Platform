@@ -171,6 +171,14 @@ export class BranchesService {
       { requireActive: false },
     );
 
+    if (dto.status !== undefined) {
+      this.staffAuth.assertOwnerOrPlatformAdmin(
+        actor,
+        staffRole,
+        'change branch status',
+      );
+    }
+
     const updated = await this.prisma.branch.update({
       where: { id: existing.id },
       data: {
@@ -193,7 +201,9 @@ export class BranchesService {
         ...(dto.checkinChallengeTtlSeconds !== undefined
           ? { checkinChallengeTtlSeconds: dto.checkinChallengeTtlSeconds }
           : {}),
-        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.status !== undefined && dto.status !== null
+          ? { status: dto.status }
+          : {}),
       },
     });
 

@@ -78,7 +78,10 @@ export class BranchesController {
 
   @Patch('branches/:branchId')
   @TenantRoles(TenantRole.OWNER, TenantRole.MANAGER)
-  @ApiOperation({ summary: 'Update branch settings and geofence coordinates' })
+  @ApiOperation({
+    summary:
+      'Update branch settings and geofence coordinates (OWNER/SUPER_ADMIN only for status changes)',
+  })
   update(
     @TenantId() tenantId: string,
     @CurrentUser() user: AuthenticatedUser,
